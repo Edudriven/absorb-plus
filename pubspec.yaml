@@ -1,0 +1,203 @@
+name: absorb
+description: "Absorb+ — A modern audiobook, ebook, and podcast player supporting Audiobookshelf, BookOrbit, and Direct Cloud (Google Drive, MEGA, OneDrive)."
+publish_to: 'none'
+version: 2.15.1+313
+
+environment:
+  sdk: '>=3.10.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  intl: any
+  
+  # Networking
+  http: ^1.1.0
+  socket_io_client: ^3.0.2
+  
+  # State Management
+  provider: ^6.1.1
+  
+  # Storage
+  shared_preferences: ^2.2.2
+  
+  # Image caching
+  cached_network_image: ^3.3.0
+  # Covers for the Windows media overlay come out of the image cache.
+  flutter_cache_manager: ^3.4.1
+  # For ImageRenderMethodForWeb: web covers decode through Flutter instead of
+  # borrowing <img> elements the browser can empty (they drew black).
+  cached_network_image_platform_interface: ^4.1.1
+
+  # Audio playback
+  just_audio:
+    path: packages/just_audio
+    
+  audio_service:
+    path: packages/audio_service
+
+  # Windows has no just_audio engine of its own; this plays through libmpv.
+  # Vendored so a seek into another track lands at its spot, not the top.
+  just_audio_media_kit:
+    path: packages/just_audio_media_kit
+  media_kit_libs_windows_audio: ^1.0.9
+
+  # On-device bookmark transcription (Whisper, opt-in). No ffmpeg companion:
+  # we feed it 16kHz mono WAV produced by native decoders (MediaCodec / AVAssetReader).
+  # Vendored from 1.5.2: the arm64 build was plain armv8-a with no dotprod/fp16
+  # kernels, no_fallback was never read out of the request, and there was no way
+  # to see where inference time went. See packages/whisper_ggml_plus.
+  whisper_ggml_plus:
+    path: packages/whisper_ggml_plus
+
+  # Reading EPUB text without a WebView (transcript ebook cross-reference).
+  archive: ^4.0.9
+  html: ^0.15.4
+  xml: ^6.5.0
+
+  # CarPlay - vendored copy of 1.2.11 with a patched image loader (downsampled +
+  # cached list thumbnails) so large browse lists don't run CarPlay out of memory.
+  flutter_carplay:
+    path: packages/flutter_carplay
+  
+  # Permissions
+  permission_handler: ^12.0.1
+
+  # Downloads & offline
+  path_provider: ^2.1.1
+  connectivity_plus: ^6.0.3
+  # Native background downloads (iOS background URLSession, Android foreground service)
+  background_downloader: 9.5.5
+
+  # In-app APK install (GitHub flavor updater)
+  open_filex: ^4.5.0
+  
+  # Shake detection for sleep timer
+  sensors_plus: ^4.0.2
+
+  # Download notifications
+  flutter_local_notifications: ^17.2.1
+
+  # Background new-episode checks (Android)
+  workmanager: ^0.9.0
+
+  device_info_plus: ^11.0.0
+
+  # choose file location
+  file_picker: ^8.0.0
+
+  package_info_plus: ^8.0.0
+
+  #OIDC
+  crypto: ^3.0.3
+  url_launcher: ^6.2.5
+  flutter_web_auth_2: ^5.0.1
+  # flutter_web_auth_2's sign-in window on Windows and Linux; main hands
+  # it the run that draws that window's title bar.
+  desktop_webview_window: ^0.2.3
+
+  # Pausing for interruptions
+  audio_session: ^0.1.21
+
+  # chromecast. Vendored without its iOS side: Absorb only casts from
+  # Android, and the plugin's Swift package pulls a Cast SDK that now wants
+  # iOS 16, which broke the iOS build for nothing.
+  flutter_chrome_cast:
+    path: packages/flutter_chrome_cast
+
+  # Log sharing
+  share_plus: ^10.0.0
+  web: ^1.1.1
+  app_links: ^7.2.1
+  qr_flutter: ^4.1.0
+
+  # Homescreen widget
+  home_widget: ^0.7.0
+
+  # App icon long-press shortcuts (Continue Listening / Downloads)
+  quick_actions: ^1.0.8
+
+  # One-time store review prompt (stripped for the F-Droid build)
+  in_app_review: ^2.0.9
+
+  # Splash screen (preserve during init)
+  flutter_native_splash: ^2.4.4
+  vibration: ^3.1.8
+  webview_flutter: ^4.13.1
+  flutter_markdown_plus: ^1.0.7
+  palette_generator: ^0.3.3+7
+
+  # eBook reader - vendored to stream book bytes into the WebView in chunks;
+  # upstream serializes the whole file into one script string, which crashed
+  # the app with OOM on a 322MB illustrated epub
+  flutter_epub_viewer:
+    path: packages/flutter_epub_viewer
+
+  # PDF reader (non-EPUB ebooks route here)
+  pdfrx: ^2.4.7
+
+  # foliate-js host for MOBI/AZW3/FB2/CBZ (already transitive via the epub
+  # viewer; pinned direct so the bridge API is a declared dependency)
+  flutter_inappwebview: ^6.0.0
+  flutter_svg: ^2.3.0
+  google_sign_in: ^6.2.2
+  googleapis: ^19.0.0
+  extension_google_sign_in_as_googleapis_auth: ^2.0.13
+  firebase_core: ^5.2.0
+  cloud_firestore: ^7.2.0
+  pointycastle: ^4.0.0
+  firebase_auth: ^7.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.1
+  flutter_launcher_icons: ^0.14.3
+  # scripts/make_app_icons.dart draws the app icon colors with it.
+  image: ^4.8.0
+  change_app_package_name: ^1.5.0
+  rename_app: ^1.6.5
+  mocktail: ^1.0.4
+
+dependency_overrides:
+  audio_service_web:
+    path: packages/audio_service_web
+  # Vendored for a null-pointer fix in its JavaScript handler reply, which
+  # crashed the Windows app whenever the reader loaded a book.
+  flutter_inappwebview_windows:
+    path: packages/flutter_inappwebview_windows
+
+flutter:
+  generate: true
+  uses-material-design: true
+  assets:
+    - assets/icon/
+    - assets/audio/
+    - assets/foliate/
+    - assets/foliate/foliate-js/
+    - assets/foliate/foliate-js/vendor/
+  shaders:
+    - shaders/page_curl.frag
+    - shaders/page_ripple.frag
+  fonts:
+    - family: NotoSansJP
+      fonts:
+        - asset: assets/fonts/NotoSansJP-Regular.otf
+
+flutter_launcher_icons:
+  android: true
+  ios: true
+  remove_alpha_ios: true
+  image_path: "assets/icon/app_icon.png"
+  adaptive_icon_background: "#000000"
+  adaptive_icon_foreground: "assets/icon/app_icon_foreground.png"
+
+flutter_native_splash:
+  color: "#000000"
+  image: "assets/icon/splash_logo.png"
+  android_12:
+    color: "#000000"
+    image: "assets/icon/splash_logo.png"
+  ios: true
