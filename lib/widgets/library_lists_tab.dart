@@ -66,7 +66,9 @@ class LibraryListsTab extends StatelessWidget {
     final tt = Theme.of(context).textTheme;
     final l = AppLocalizations.of(context)!;
     // BookOrbit has collections and Smart Scopes, no playlists.
+    // Direct cloud (GDrive/MEGA/OneDrive) has no server-side collections.
     final bookOrbit = ServerBackend.active.isBookOrbit;
+    final directCloud = ServerBackend.active.isDirectCloud;
     final headers = <Widget>[if (headerSliver != null) headerSliver!];
 
     Widget body;
@@ -96,7 +98,9 @@ class LibraryListsTab extends StatelessWidget {
                                 ? l.listsLoadFailed
                                 : bookOrbit
                                     ? l.listsNoneBookOrbit
-                                    : l.listsNone,
+                                    : directCloud
+                                        ? l.listsNoneDirectCloud
+                                        : l.listsNone,
                             style: tt.bodyLarge
                                 ?.copyWith(color: cs.onSurfaceVariant)),
                         const SizedBox(height: 6),
@@ -110,7 +114,9 @@ class LibraryListsTab extends StatelessWidget {
                                     : l.listsLoadFailedHint
                                 : bookOrbit
                                     ? l.listsNoneHintBookOrbit
-                                    : l.listsNoneHint,
+                                    : directCloud
+                                        ? l.listsNoneHintDirectCloud
+                                        : l.listsNoneHint,
                             textAlign: TextAlign.center,
                             style: tt.bodySmall?.copyWith(
                                 color: cs.onSurfaceVariant

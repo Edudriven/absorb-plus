@@ -753,6 +753,7 @@ mixin _CoreMixin on ChangeNotifier, _StateMixin {
     if (finished) mp['isFinished'] = true;
     _progressMap[itemId] = mp;
     _localProgressOverrides.remove(itemId);
+    _currentlyReadingItemId = finished ? null : itemId;
     // Reading again after a reset or "not finished" is new progress; while
     // the item stayed marked reset, the reader couldn't see its own saved
     // page and started over on every open.
@@ -809,7 +810,14 @@ mixin _CoreMixin on ChangeNotifier, _StateMixin {
         if (itemMap != null) break;
       }
     }
-    if (itemMap == null) return;
+    // If still not found, synthesize a minimal entry so the continue-reading
+    // shelf is created even on the very first open of an ebook.
+    itemMap ??= {
+      'id': itemId,
+      'libraryId': selectedLibraryId,
+      'mediaType': 'book',
+      'media': <String, dynamic>{},
+    };
 
     final updatedItem = Map<String, dynamic>.from(itemMap)
       ..['userMediaProgress'] = Map<String, dynamic>.from(progress);
@@ -1810,6 +1818,21 @@ mixin _CoreMixin on ChangeNotifier, _StateMixin {
     }
     final since = _readerQuietAt;
     _readerQuietAt = null;
+    // Persist the ebook card's front position in the absorbing queue before
+    // clearing the identifier. Without this, by the time the user navigates
+    // to the Absorbing screen the identifier is already null and the
+    // buildAbsorbingList move-to-front guard never fires.
+    if (_currentlyReadingItemId != null) {
+      (this as _AbsorbingMixin).moveAbsorbingToFront(_currentlyReadingItemId!);
+      // Remember which item was promoted so buildAbsorbingList can protect it
+      // from being bumped to 2nd place by the lastFinishedId logic.
+      _freshReadFrontKey = _currentlyReadingItemId;
+      // Notify immediately so AbsorbingScreen sees the updated list order
+      // (and the freshReadFrontKey) on its very next build, without waiting
+      // for the socket reconnect or any other async path.
+      notifyListeners();
+    }
+    _currentlyReadingItemId = null;
     debugPrint('[Library] Reader closed - waking live work');
     // Backgrounded while reading: the background handler owns the wake-up.
     if (_isBackgrounded) return;
@@ -1902,7 +1925,19 @@ mixin _CoreMixin on ChangeNotifier, _StateMixin {
     if (!_isBackgrounded && !_readerQuiet) {
       _softReconnectSocket();
     }
+    if (_freshReadFrontKey != null) {
+      _freshReadFrontKey = null;
+      final player = AudioPlayerService();
+      if (player.currentItemId != null) {
+        final key = player.currentEpisodeId != null
+            ? '${player.currentItemId!}-${player.currentEpisodeId!}'
+            : player.currentItemId!;
+        (this as _AbsorbingMixin).moveAbsorbingToFront(key);
+      }
+      notifyListeners();
+    }
     _startLocalProbeTimer();
+    _startLiveProgressTimer();
   }
 
   void onPlaybackStopped() {
@@ -1910,6 +1945,46 @@ mixin _CoreMixin on ChangeNotifier, _StateMixin {
       _softDisconnectSocket();
       _stopLocalProbeTimer();
     }
+    _stopLiveProgressTimer();
+  }
+
+  static const _liveProgressInterval = Duration(seconds: 5);
+
+  void _startLiveProgressTimer() {
+    _liveProgressTimer?.cancel();
+    _liveProgressTimer = Timer.periodic(_liveProgressInterval, (_) {
+      _tickLiveProgress();
+    });
+  }
+
+  void _stopLiveProgressTimer() {
+    _liveProgressTimer?.cancel();
+    _liveProgressTimer = null;
+    // Write one final snapshot so the row shows the last known position
+    // after the player stops (e.g. pause or end).
+    _tickLiveProgress();
+  }
+
+  void _tickLiveProgress() {
+    final player = AudioPlayerService();
+    if (player.currentItemId == null) return;
+    // Only track episodes; books update via the socket echo path which is
+    // already fast enough for the book detail sheet.
+    final episodeId = player.currentEpisodeId;
+    if (episodeId == null || episodeId.isEmpty) return;
+    final key = '${player.currentItemId}-$episodeId';
+    // A locally-finished item must not be overwritten with a mid-play fraction.
+    if (_locallyFinishedItems.contains(key)) return;
+    final durMs = (player.totalDuration * 1000).round();
+    if (durMs <= 0) return;
+    final posMs = player.position.inMilliseconds;
+    final progress = (posMs / durMs).clamp(0.0, 1.0);
+    final existing = _localProgressOverrides[key] ??
+        (_progressMap[key]?['progress'] as num?)?.toDouble() ?? 0.0;
+    // Skip a no-op notify: only write when progress moved by at least 0.5 %.
+    if ((progress - existing).abs() < 0.005) return;
+    _localProgressOverrides[key] = progress;
+    notifyListeners();
   }
 
   void _softDisconnectSocket() {

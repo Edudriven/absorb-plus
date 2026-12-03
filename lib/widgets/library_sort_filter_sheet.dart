@@ -46,6 +46,8 @@ class SortFilterSheet extends StatefulWidget {
   final VoidCallback onClearFilter;
   final bool collapseSeries;
   final ValueChanged<bool> onCollapseSeriesChanged;
+  final bool hideSingleSeries;
+  final ValueChanged<bool> onHideSingleSeriesChanged;
   final bool isPodcastLibrary;
   final bool canAccessExplicitContent;
   final LibraryTab libraryTab;
@@ -81,6 +83,7 @@ class SortFilterSheet extends StatefulWidget {
     required this.onSortChanged, required this.onSortDirectionToggled,
     required this.onFilterChanged, required this.onClearFilter,
     this.collapseSeries = false, required this.onCollapseSeriesChanged,
+    this.hideSingleSeries = false, required this.onHideSingleSeriesChanged,
     required this.isPodcastLibrary,
     this.canAccessExplicitContent = false,
     this.libraryTab = LibraryTab.library,
@@ -110,6 +113,7 @@ class _SortFilterSheetState extends State<SortFilterSheet> with SingleTickerProv
   bool _publisherExpanded = false;
   bool _publishedDecadeExpanded = false;
   late bool _collapseSeries;
+  late bool _hideSingleSeries;
 
   bool get _showFilterTab =>
       widget.libraryTab == LibraryTab.library ||
@@ -124,6 +128,7 @@ class _SortFilterSheetState extends State<SortFilterSheet> with SingleTickerProv
   void initState() {
     super.initState();
     _collapseSeries = widget.collapseSeries;
+    _hideSingleSeries = widget.hideSingleSeries;
     final tabCount = 1 + (_showFilterTab ? 1 : 0);
     _tabCtrl = TabController(
       length: tabCount, vsync: this,
@@ -304,6 +309,40 @@ class _SortFilterSheetState extends State<SortFilterSheet> with SingleTickerProv
                   onChanged: (v) {
                     setState(() => _collapseSeries = v);
                     widget.onCollapseSeriesChanged(v);
+                  },
+                  activeThumbColor: cs.primary,
+                ),
+              ]),
+            ),
+          ),
+        if (widget.libraryTab == LibraryTab.series)
+          GestureDetector(
+            onTap: () {
+              setState(() => _hideSingleSeries = !_hideSingleSeries);
+              widget.onHideSingleSeriesChanged(_hideSingleSeries);
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              margin: const EdgeInsets.only(bottom: 4),
+              decoration: BoxDecoration(
+                color: _hideSingleSeries ? cs.primary.withValues(alpha: Tints.soft) : Colors.transparent,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(children: [
+                Icon(Icons.filter_1_rounded, size: 20,
+                  color: _hideSingleSeries ? cs.primary : cs.onSurfaceVariant),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(l.libHideSingleSeries, style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: _hideSingleSeries ? FontWeight.w600 : FontWeight.w400,
+                    color: _hideSingleSeries ? cs.primary : cs.onSurface)),
+                ),
+                Switch(
+                  value: _hideSingleSeries,
+                  onChanged: (v) {
+                    setState(() => _hideSingleSeries = v);
+                    widget.onHideSingleSeriesChanged(v);
                   },
                   activeThumbColor: cs.primary,
                 ),

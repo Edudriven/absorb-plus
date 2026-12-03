@@ -18,6 +18,7 @@ import 'package:desktop_webview_window/desktop_webview_window.dart';
 import 'l10n/app_localizations.dart';
 
 import 'package:device_info_plus/device_info_plus.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import 'providers/auth_provider.dart';
 import 'providers/library_provider.dart';
@@ -106,6 +107,29 @@ ColorScheme manualColorScheme(Color seed, Brightness brightness) {
       ? Colors.white
       : Colors.black;
   return base.copyWith(primary: seed, onPrimary: onSeed);
+}
+
+/// Material 3's Typography adds a small letterSpacing (0.1-0.5) to every
+/// body/title/label style. Devanagari shaping joins matras to the base
+/// consonant, and those extra per-character gaps split them apart, so Hindi
+/// text in descriptions and highlights renders as broken letters. Zero the
+/// spacing and re-assert the Devanagari font fallback on the styles that run
+/// actual reading content (display/headline are large numerals/headings that
+/// rarely carry Devanagari body text, so they keep their tracking).
+TextTheme devanagariSafeTextTheme(TextTheme base, List<String> fontFamilyFallback) {
+  TextStyle fix(TextStyle? s) => (s ?? const TextStyle())
+      .copyWith(letterSpacing: 0.0, fontFamilyFallback: fontFamilyFallback);
+  return base.copyWith(
+    bodyLarge: fix(base.bodyLarge),
+    bodyMedium: fix(base.bodyMedium),
+    bodySmall: fix(base.bodySmall),
+    titleLarge: fix(base.titleLarge),
+    titleMedium: fix(base.titleMedium),
+    titleSmall: fix(base.titleSmall),
+    labelLarge: fix(base.labelLarge),
+    labelMedium: fix(base.labelMedium),
+    labelSmall: fix(base.labelSmall),
+  );
 }
 /// Route transition that just shows the page - e-ink panels smear animations
 /// into a mess of ghosting, so pages should simply appear.
@@ -309,6 +333,10 @@ void main(List<String> args) async {
       final info = await DeviceInfoPlugin().androidInfo.timeout(const Duration(seconds: 2));
       AppPlatform.isTv = info.systemFeatures.contains('android.software.leanback');
     } catch (_) {}
+    try {
+      final pkg = await PackageInfo.fromPlatform();
+      AppPlatform.isDevFlavor = pkg.packageName.endsWith('.dev');
+    } catch (_) {}
     // A TV has only the remote, so focus always shows, not only after the
     // first key press as Flutter assumes.
     if (AppPlatform.isTv) FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
@@ -425,7 +453,13 @@ class AbsorbApp extends StatelessWidget {
         final isJapanese =
             (overrideLocale ?? WidgetsBinding.instance.platformDispatcher.locale)
                 .languageCode == 'ja';
-        final cjkFallback = isJapanese ? const ['NotoSansJP'] : null;
+        // Devanagari (Hindi/Marathi book titles, authors, chapter names) is
+        // always in the fallback chain: many Android builds ship no complete
+        // Devanagari face (missing conjuncts), so we bundle Noto ones and
+        // keep them last so the platform font is preferred when complete.
+        final fontFallback = isJapanese
+            ? const ['NotoSansJP', 'NotoSansDevanagari']
+            : const ['NotoSansDevanagari'];
         final isManual = colorSourceNotifier.value == 'manual';
 
         // Set system chrome to match active theme
@@ -546,16 +580,182 @@ class AbsorbApp extends StatelessWidget {
                     },
                   );
 
+            // Themes are built as locals so the resolved TextTheme can be
+            // patched afterwards: Material 3's default typography adds
+            // letterSpacing to every body/title/label style, which splits
+            // Devanagari matras apart in Hindi text (see
+            // devanagariSafeTextTheme). Patching the resolved theme keeps
+            // the font fallbacks ThemeData already applied from
+            // fontFamilyFallback.
+            final lightThemeBase = ThemeData(
+              useMaterial3: true,
+              colorScheme: lightScheme,
+              fontFamilyFallback: fontFallback,
+              scaffoldBackgroundColor: lightScheme.surface,
+              // Ink ripples ghost on e-ink, so touch feedback goes silent.
+              splashFactory: isEink ? NoSplash.splashFactory : null,
+              highlightColor: isEink ? Colors.transparent : null,
+              cardTheme: CardThemeData(
+                color: lightScheme.surfaceContainerHigh,
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  // Near-white surfaces blend together on e-ink; a hairline
+                  // keeps cards readable as cards.
+                  side: isEink
+                      ? const BorderSide(color: Colors.black38)
+                      : BorderSide.none,
+                ),
+              ),
+              navigationBarTheme: NavigationBarThemeData(
+                backgroundColor: lightScheme.surface,
+                // E-ink: a solid black pill with a white icon beats a 15%
+                // tint that dithers away.
+                indicatorColor: isEink
+                    ? Colors.black
+                    : lightScheme.primary.withValues(alpha: 0.15),
+                iconTheme: isEink
+                    ? WidgetStateProperty.resolveWith(
+                        (states) => IconThemeData(
+                          color: states.contains(WidgetState.selected)
+                              ? Colors.white
+                              : Colors.black,
+                        ),
+                      )
+                    // The selected tab wears the app's color.
+                    : WidgetStateProperty.resolveWith(
+                        (states) => IconThemeData(
+                          size: 24,
+                          color: states.contains(WidgetState.selected)
+                              ? lightScheme.primary
+                              : lightScheme.onSurfaceVariant,
+                        ),
+                      ),
+                labelTextStyle: WidgetStatePropertyAll(
+                  TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: lightScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              appBarTheme: AppBarTheme(
+                backgroundColor: lightScheme.surface,
+                surfaceTintColor: Colors.transparent,
+                scrolledUnderElevation: 0,
+              ),
+              searchBarTheme: SearchBarThemeData(
+                backgroundColor: WidgetStatePropertyAll(
+                  lightScheme.surfaceContainerHigh,
+                ),
+                elevation: const WidgetStatePropertyAll(0),
+                shape: WidgetStatePropertyAll(
+                  RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                ),
+              ),
+              bottomSheetTheme: BottomSheetThemeData(
+                backgroundColor: lightScheme.surfaceContainerLow,
+                shape: const RoundedRectangleBorder(
+                  borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+                ),
+                constraints: AppPlatform.lacksPhonePlugins
+                    ? const BoxConstraints(maxWidth: 640)
+                    : null,
+              ),
+              snackBarTheme: SnackBarThemeData(
+                backgroundColor: lightScheme.inverseSurface,
+                contentTextStyle: TextStyle(color: lightScheme.onInverseSurface),
+                actionTextColor: lightScheme.inversePrimary,
+                behavior: SnackBarBehavior.floating,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              pageTransitionsTheme: pageTransition,
+            );
+            final lightTheme = lightThemeBase.copyWith(
+              textTheme: devanagariSafeTextTheme(lightThemeBase.textTheme, fontFallback),
+            );
+            final darkThemeBase = ThemeData(
+              useMaterial3: true,
+              colorScheme: darkScheme,
+              fontFamilyFallback: fontFallback,
+              scaffoldBackgroundColor: isFlat ? Colors.black : const Color(0xFF0E0E0E),
+              cardTheme: CardThemeData(
+                color: darkScheme.surfaceContainerHigh,
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                ),
+              ),
+              navigationBarTheme: NavigationBarThemeData(
+                backgroundColor: isFlat ? Colors.black : const Color(0xFF0E0E0E),
+                indicatorColor: darkScheme.primary.withValues(alpha: 0.15),
+                iconTheme: WidgetStateProperty.resolveWith(
+                  (states) => IconThemeData(
+                    size: 24,
+                    color: states.contains(WidgetState.selected)
+                        ? darkScheme.primary
+                        : darkScheme.onSurfaceVariant,
+                  ),
+                ),
+                labelTextStyle: WidgetStatePropertyAll(
+                  TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: darkScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              appBarTheme: AppBarTheme(
+                backgroundColor: isFlat ? Colors.black : const Color(0xFF0E0E0E),
+                surfaceTintColor: Colors.transparent,
+                scrolledUnderElevation: 0,
+              ),
+              searchBarTheme: SearchBarThemeData(
+                backgroundColor: WidgetStatePropertyAll(
+                  darkScheme.surfaceContainerHigh,
+                ),
+                elevation: const WidgetStatePropertyAll(0),
+                shape: WidgetStatePropertyAll(
+                  RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                ),
+              ),
+              bottomSheetTheme: BottomSheetThemeData(
+                backgroundColor: isFlat ? Colors.black : const Color(0xFF1A1A1A),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+                ),
+                constraints: AppPlatform.lacksPhonePlugins
+                    ? const BoxConstraints(maxWidth: 640)
+                    : null,
+              ),
+              snackBarTheme: SnackBarThemeData(
+                backgroundColor: darkScheme.surfaceContainerHighest,
+                contentTextStyle: TextStyle(color: darkScheme.onSurface),
+                actionTextColor: darkScheme.primary,
+                behavior: SnackBarBehavior.floating,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              pageTransitionsTheme: pageTransition,
+            );
+            final darkTheme = darkThemeBase.copyWith(
+              textTheme: devanagariSafeTextTheme(darkThemeBase.textTheme, fontFallback),
+            );
+
+
             return MaterialApp(
               navigatorKey: rootNavigatorKey,
               title: 'Absorb+',
               debugShowCheckedModeBanner: false,
               scrollBehavior:
                   AppPlatform.lacksPhonePlugins ? const _AppScrollBehavior() : null,
-              // On a TV the arrows move between controls; a slider only takes
-              // them after OK, instead of keeping every arrow once reached.
-              // Material's focus highlight is a faint wash, invisible from
-              // the couch; a TV gets a strong one.
               builder: AppPlatform.isTv
                   ? (context, child) {
                       final theme = Theme.of(context);
@@ -578,6 +778,34 @@ class AbsorbApp extends StatelessWidget {
                         ),
                       );
                     }
+                  : AppPlatform.isDevFlavor
+                  ? (context, child) => Stack(
+                      children: [
+                        child!,
+                        Positioned(
+                          top: MediaQuery.of(context).padding.top + 6,
+                          right: 10,
+                          child: IgnorePointer(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFE65100).withValues(alpha: 0.92),
+                                borderRadius: BorderRadius.circular(20),
+                              ),
+                              child: const Text(
+                                'DEV',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 1.2,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    )
                   : null,
               locale: overrideLocale,
               localizationsDelegates: AppLocalizations.localizationsDelegates,
@@ -593,161 +821,8 @@ class AbsorbApp extends StatelessWidget {
                 return const Locale('en');
               },
               themeMode: currentMode,
-              theme: ThemeData(
-                useMaterial3: true,
-                colorScheme: lightScheme,
-                fontFamilyFallback: cjkFallback,
-                scaffoldBackgroundColor: lightScheme.surface,
-                // Ink ripples ghost on e-ink, so touch feedback goes silent.
-                splashFactory: isEink ? NoSplash.splashFactory : null,
-                highlightColor: isEink ? Colors.transparent : null,
-                cardTheme: CardThemeData(
-                  color: lightScheme.surfaceContainerHigh,
-                  elevation: 0,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    // Near-white surfaces blend together on e-ink; a hairline
-                    // keeps cards readable as cards.
-                    side: isEink
-                        ? const BorderSide(color: Colors.black38)
-                        : BorderSide.none,
-                  ),
-                ),
-                navigationBarTheme: NavigationBarThemeData(
-                  backgroundColor: lightScheme.surface,
-                  // E-ink: a solid black pill with a white icon beats a 15%
-                  // tint that dithers away.
-                  indicatorColor: isEink
-                      ? Colors.black
-                      : lightScheme.primary.withValues(alpha: 0.15),
-                  iconTheme: isEink
-                      ? WidgetStateProperty.resolveWith(
-                          (states) => IconThemeData(
-                            color: states.contains(WidgetState.selected)
-                                ? Colors.white
-                                : Colors.black,
-                          ),
-                        )
-                      // The selected tab wears the app's color.
-                      : WidgetStateProperty.resolveWith(
-                          (states) => IconThemeData(
-                            size: 24,
-                            color: states.contains(WidgetState.selected)
-                                ? lightScheme.primary
-                                : lightScheme.onSurfaceVariant,
-                          ),
-                        ),
-                  labelTextStyle: WidgetStatePropertyAll(
-                    TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
-                      color: lightScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-                appBarTheme: AppBarTheme(
-                  backgroundColor: lightScheme.surface,
-                  surfaceTintColor: Colors.transparent,
-                  scrolledUnderElevation: 0,
-                ),
-                searchBarTheme: SearchBarThemeData(
-                  backgroundColor: WidgetStatePropertyAll(
-                    lightScheme.surfaceContainerHigh,
-                  ),
-                  elevation: const WidgetStatePropertyAll(0),
-                  shape: WidgetStatePropertyAll(
-                    RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                  ),
-                ),
-                bottomSheetTheme: BottomSheetThemeData(
-                  backgroundColor: lightScheme.surfaceContainerLow,
-                  shape: const RoundedRectangleBorder(
-                    borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-                  ),
-                  constraints: AppPlatform.lacksPhonePlugins
-                      ? const BoxConstraints(maxWidth: 640)
-                      : null,
-                ),
-                snackBarTheme: SnackBarThemeData(
-                  backgroundColor: lightScheme.inverseSurface,
-                  contentTextStyle: TextStyle(color: lightScheme.onInverseSurface),
-                  actionTextColor: lightScheme.inversePrimary,
-                  behavior: SnackBarBehavior.floating,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
-                pageTransitionsTheme: pageTransition,
-              ),
-              darkTheme: ThemeData(
-                useMaterial3: true,
-                colorScheme: darkScheme,
-                fontFamilyFallback: cjkFallback,
-                scaffoldBackgroundColor: isFlat ? Colors.black : const Color(0xFF0E0E0E),
-                cardTheme: CardThemeData(
-                  color: darkScheme.surfaceContainerHigh,
-                  elevation: 0,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                ),
-                navigationBarTheme: NavigationBarThemeData(
-                  backgroundColor: isFlat ? Colors.black : const Color(0xFF0E0E0E),
-                  indicatorColor: darkScheme.primary.withValues(alpha: 0.15),
-                  iconTheme: WidgetStateProperty.resolveWith(
-                    (states) => IconThemeData(
-                      size: 24,
-                      color: states.contains(WidgetState.selected)
-                          ? darkScheme.primary
-                          : darkScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  labelTextStyle: WidgetStatePropertyAll(
-                    TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
-                      color: darkScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-                appBarTheme: AppBarTheme(
-                  backgroundColor: isFlat ? Colors.black : const Color(0xFF0E0E0E),
-                  surfaceTintColor: Colors.transparent,
-                  scrolledUnderElevation: 0,
-                ),
-                searchBarTheme: SearchBarThemeData(
-                  backgroundColor: WidgetStatePropertyAll(
-                    darkScheme.surfaceContainerHigh,
-                  ),
-                  elevation: const WidgetStatePropertyAll(0),
-                  shape: WidgetStatePropertyAll(
-                    RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                  ),
-                ),
-                bottomSheetTheme: BottomSheetThemeData(
-                  backgroundColor: isFlat ? Colors.black : const Color(0xFF1A1A1A),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-                  ),
-                  constraints: AppPlatform.lacksPhonePlugins
-                      ? const BoxConstraints(maxWidth: 640)
-                      : null,
-                ),
-                snackBarTheme: SnackBarThemeData(
-                  backgroundColor: darkScheme.surfaceContainerHighest,
-                  contentTextStyle: TextStyle(color: darkScheme.onSurface),
-                  actionTextColor: darkScheme.primary,
-                  behavior: SnackBarBehavior.floating,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
-                pageTransitionsTheme: pageTransition,
-              ),
+              theme: lightTheme,
+              darkTheme: darkTheme,
               home: AuthGate(setupLinkStream: setupLinkStream),
             );
       },

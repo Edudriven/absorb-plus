@@ -158,7 +158,6 @@ class HomeSection extends StatelessWidget {
                     style: tt.titleSmall?.copyWith(
                       fontWeight: FontWeight.w500,
                       color: cs.onSurface.withValues(alpha: 0.8),
-                      letterSpacing: 0.3,
                     ),
                   ),
                   if (onTitleTap != null) ...[

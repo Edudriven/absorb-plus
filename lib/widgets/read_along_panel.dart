@@ -531,7 +531,7 @@ class _JobCard extends StatelessWidget {
         Row(children: [
           Expanded(
             child: Text(l.readAlong.toUpperCase(),
-                style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant, fontWeight: FontWeight.w700, letterSpacing: 0.8)),
+                style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant, fontWeight: FontWeight.w700)),
           ),
           if (othersJob)
             Flexible(

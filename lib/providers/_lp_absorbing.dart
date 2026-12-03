@@ -42,6 +42,11 @@ mixin _AbsorbingMixin on ChangeNotifier, _StateMixin, _CoreMixin {
     // The user engaged with the queue, so the "keep a fresh episode on top"
     // protection has done its job - drop it.
     setFreshQueuedFront(null);
+    // If a different item is being promoted (e.g. audio starts), clear the
+    // freshReadFrontKey protection so lastFinishedId can work normally again.
+    if (key != _freshReadFrontKey) {
+      _freshReadFrontKey = null;
+    }
     if (_absorbingBookIds.first == key) return;
     _absorbingBookIds.remove(key);
     _absorbingBookIds.insert(0, key);

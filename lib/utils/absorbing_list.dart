@@ -169,13 +169,35 @@ List<Map<String, dynamic>> buildAbsorbingList(
     }
   }
 
+  // If currently reading an ebook (no audio playing), move it to front.
+  final readingId = lib.currentlyReadingItemId;
+  bool ebookMovedToFront = false;
+  if (!suppressReorder && readingId != null && !player.isPlaying && !cast.isCasting) {
+    final ri = items.indexWhere((b) => absorbingKeyOf(b) == readingId);
+    if (ri > 0) {
+      final item = items.removeAt(ri);
+      items.insert(0, item);
+      ebookMovedToFront = true;
+    } else if (ri == 0) {
+      ebookMovedToFront = true;
+    }
+  }
+
   // When nothing is playing, keep the last-finished item at the front
-  // Only if it matches the current library type
+  // Only if it matches the current library type.
+  // Skip this if an ebook was just moved to front (reader is still open) OR
+  // if freshReadFrontKey is at index 0 (reader recently closed), so that the
+  // ebook card is NEVER bumped to 2nd place by lastFinishedId.
+  final freshReadKey = lib.freshReadFrontKey;
+  final freshReadOnTop = freshReadKey != null &&
+      items.isNotEmpty &&
+      absorbingKeyOf(items[0]) == freshReadKey;
   if (!player.hasBook &&
       !cast.isCasting &&
+      !ebookMovedToFront &&
+      !freshReadOnTop &&
       lastFinishedId != null &&
-      !removes.contains(lastFinishedId)) {
-    // Compound podcast keys are "uuid-uuid" (>36 chars); plain book UUIDs are 36.
+      !removes.contains(lastFinishedId)) {    // Compound podcast keys are "uuid-uuid" (>36 chars); plain book UUIDs are 36.
     final finishedIsPodcast = lastFinishedId.length > 36;
     if (mergeLibraries || finishedIsPodcast == isPod) {
       final finishedIdx = items.indexWhere((b) => absorbingKeyOf(b) == lastFinishedId);

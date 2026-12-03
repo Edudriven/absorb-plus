@@ -46,6 +46,13 @@ class AppLocalizationsDe extends AppLocalizations {
       'Sammlungen und Smart Scopes werden auf deinem BookOrbit-Server erstellt und hier angezeigt.';
 
   @override
+  String get listsNoneDirectCloud => 'No collections';
+
+  @override
+  String get listsNoneHintDirectCloud =>
+      'Collections and playlists aren\'t available for Google Drive, MEGA, or OneDrive libraries.';
+
+  @override
   String get listsLoadFailedHintBookOrbit =>
       'Absorb konnte deinen Server für Sammlungen und Smart Scopes nicht erreichen.';
 

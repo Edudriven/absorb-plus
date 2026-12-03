@@ -11,6 +11,8 @@
   "listsLoadFailedHint": "Absorb couldn't reach your server for collections and playlists.",
   "listsNoneBookOrbit": "No collections or Smart Scopes",
   "listsNoneHintBookOrbit": "Collections and Smart Scopes are made on your BookOrbit server, and show up here.",
+  "listsNoneDirectCloud": "No collections",
+  "listsNoneHintDirectCloud": "Collections and playlists aren't available for your library type.",
   "listsLoadFailedHintBookOrbit": "Absorb couldn't reach your server for collections and Smart Scopes.",
   "cancel": "Cancel",
   "delete": "Delete",

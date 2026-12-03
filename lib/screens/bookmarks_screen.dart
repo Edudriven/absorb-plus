@@ -21,6 +21,7 @@ import '../services/download_service.dart';
 import '../services/ebook_annotation_service.dart';
 import '../services/highlight_sync.dart';
 import '../services/narration_service.dart';
+import '../utils/devanagari_text.dart';
 import '../utils/episode_key.dart';
 import '../widgets/absorb_page_header.dart';
 import '../widgets/adaptive_modal.dart';
@@ -693,12 +694,17 @@ class _BookmarksScreenState extends State<BookmarksScreen>
           if ((highlight.selectedText ?? '').isNotEmpty)
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
-              child: Text(
-                highlight.selectedText!,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
-              ),
+              child: Builder(builder: (context) {
+                final hlText = normalizeHighlightText(highlight.selectedText!);
+                return Text(
+                  hlText,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: devanagariTextStyle(
+                      tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+                      hlText),
+                );
+              }),
             ),
           if (narrated)
             ListTile(
@@ -1540,12 +1546,16 @@ class _HighlightRow extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                highlight.selectedText ?? '',
-                style: tt.bodyMedium,
-                maxLines: 4,
-                overflow: TextOverflow.ellipsis,
-              ),
+              Builder(builder: (context) {
+                final hlText =
+                    normalizeHighlightText(highlight.selectedText ?? '');
+                return Text(
+                  hlText,
+                  style: devanagariTextStyle(tt.bodyMedium, hlText),
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                );
+              }),
               if (highlight.note != null && highlight.note!.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(top: 4),

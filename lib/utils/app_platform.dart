@@ -17,6 +17,10 @@ abstract final class AppPlatform {
   /// device's features, before the first screen is chosen.
   static bool isTv = false;
 
+  /// True when running the dev flavor (package name ends with .dev).
+  /// Set at startup from PackageInfo before the first screen is shown.
+  static bool isDevFlavor = false;
+
   /// The phone's plugins - audio engine, downloads, widgets, car, cast,
   /// notifications - exist on Android and iOS only. The browser and, for now,
   /// the desktop OSes run without them and take the web code paths.

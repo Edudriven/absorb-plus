@@ -65,7 +65,6 @@ class AbsorbPageHeader extends StatelessWidget {
                       style: tt.headlineMedium?.copyWith(
                         fontWeight: FontWeight.w700,
                         color: tColor,
-                        letterSpacing: -0.5,
                       ),
                     ),
                   ),
@@ -99,7 +98,6 @@ class AbsorbPageHeader extends StatelessWidget {
               style: tt.headlineMedium?.copyWith(
                 fontWeight: FontWeight.w700,
                 color: tColor,
-                letterSpacing: -0.5,
               ),
             ),
           ],

@@ -40,12 +40,39 @@ class _HtmlDescriptionState extends State<HtmlDescription> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final l = AppLocalizations.of(context)!;
-    final baseStyle = widget.style ?? Theme.of(context).textTheme.bodySmall?.copyWith(
-      color: cs.onSurface.withValues(alpha: 0.7), height: 1.5);
+    // RichText spans do NOT inherit the ambient DefaultTextStyle - the base
+    // style has to carry a font fallback chain itself, or Devanagari falls
+    // back to system shaping that splits matras. So take the theme's
+    // fontFamilyFallback from the ambient style when it has one, zero the
+    // letterSpacing (Material 3's default tracking breaks Devanagari), and
+    // fall back to the bundled Noto Devanagari face when no fallback chain
+    // is available at all.
+    final ambient = DefaultTextStyle.of(context).style;
+    final ambientFallback = ambient.fontFamilyFallback;
+    final fallback = (ambientFallback == null || ambientFallback.isEmpty)
+        ? const ['NotoSansDevanagari']
+        : ambientFallback;
+    final hasDevanagari = RegExp(r'[\u0900-\u097F]').hasMatch(widget.html);
+    final callerStyle = widget.style ??
+        Theme.of(context).textTheme.bodySmall?.copyWith(
+            color: cs.onSurface.withValues(alpha: 0.7), height: 1.5);
+    // When Devanagari is present, use NotoSansDevanagari as the primary font
+    // family (with Roboto/fallback for Latin) and set it on the root TextSpan
+    // too so SkParagraph doesn't mix Roboto and Devanagari line metrics.
+    final baseStyle = (callerStyle ?? const TextStyle()).copyWith(
+      letterSpacing: 0.0,
+      fontSize: hasDevanagari && (callerStyle?.fontSize ?? 14.0) < 13.5
+          ? 13.5
+          : callerStyle?.fontSize,
+      fontFamily: hasDevanagari ? 'NotoSansDevanagari' : callerStyle?.fontFamily,
+      fontFamilyFallback: hasDevanagari
+          ? <String>['Roboto', ...fallback.where((f) => f != 'Roboto')]
+          : fallback,
+    );
     final linkColor = widget.linkColor ?? cs.primary;
 
-    final spans = _parseHtml(widget.html, baseStyle ?? const TextStyle(), linkColor);
-    final textSpan = TextSpan(children: spans);
+    final spans = _parseHtml(widget.html, baseStyle, linkColor);
+    final textSpan = TextSpan(style: baseStyle, children: spans);
     final maxLines = widget.maxLines;
     if (maxLines == null) return Text.rich(textSpan);
 
@@ -221,7 +248,11 @@ List<InlineSpan> _parseHtml(String html, TextStyle baseStyle, Color linkColor) {
 TextStyle _buildStyle(TextStyle base, bool bold, bool italic, bool isLink, Color linkColor) {
   var style = base;
   if (bold) style = style.copyWith(fontWeight: FontWeight.w600);
-  if (italic) style = style.copyWith(fontStyle: FontStyle.italic);
+  // Bundled NotoSansDevanagari has no italic face; synthetic oblique skews
+  // Devanagari matras vertically, so skip italic when Devanagari is primary.
+  if (italic && base.fontFamily != 'NotoSansDevanagari') {
+    style = style.copyWith(fontStyle: FontStyle.italic);
+  }
   if (isLink) style = style.copyWith(color: linkColor, decoration: TextDecoration.underline, decorationColor: linkColor.withValues(alpha: 0.4));
   return style;
 }

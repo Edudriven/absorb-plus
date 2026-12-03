@@ -43,7 +43,7 @@ class _AuthorAvatarImageState extends State<AuthorAvatarImage> {
     if (oldWidget.authorName != widget.authorName ||
         oldWidget.directImageUrl != widget.directImageUrl ||
         oldWidget.useWikipediaFallback != widget.useWikipediaFallback) {
-      _initLookup();
+      setState(_initLookup);
     }
   }
 

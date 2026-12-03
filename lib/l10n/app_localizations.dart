@@ -186,6 +186,18 @@ abstract class AppLocalizations {
   /// **'Collections and Smart Scopes are made on your BookOrbit server, and show up here.'**
   String get listsNoneHintBookOrbit;
 
+  /// No description provided for @listsNoneDirectCloud.
+  ///
+  /// In en, this message translates to:
+  /// **'No collections'**
+  String get listsNoneDirectCloud;
+
+  /// No description provided for @listsNoneHintDirectCloud.
+  ///
+  /// In en, this message translates to:
+  /// **'Collections and playlists aren\'t available for Google Drive, MEGA, or OneDrive libraries.'**
+  String get listsNoneHintDirectCloud;
+
   /// No description provided for @listsLoadFailedHintBookOrbit.
   ///
   /// In en, this message translates to:

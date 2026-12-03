@@ -26,7 +26,7 @@ class AuthorImageService {
 
   static final AuthorImageService instance = AuthorImageService._();
 
-  static const _prefsPrefix = 'author_img_v2_';
+  static const _prefsPrefix = 'author_img_v4_';
   static const _overridePrefix = 'author_img_override_v1_';
   static const _metaOverridePrefix = 'author_meta_override_v1_';
   static const _removedSentinel = '__removed__';
@@ -108,12 +108,22 @@ class AuthorImageService {
 
   /// Extracts the highest-ranked non-disambiguation thumbnail from Wikipedia
   /// `action=query&generator=search&prop=pageimages|pageprops|extracts` JSON,
-  /// optionally requiring author-related keywords in `extract`/`title`.
+  /// optionally requiring author-related keywords in `extract`/`title` and
+  /// optionally verifying that the page title contains [authorName].
   @visibleForTesting
   static String? parseSearchThumbnail(
     String body, {
     bool requireAuthorKeywords = false,
+    String? authorName,
   }) {
+    final lowAuthor = authorName?.toLowerCase().trim();
+    // Build a set of significant words from the author name (3+ chars) so that
+    // "Stephen King" matches "Stephen Edwin King" but not "King James".
+    final authorWords = lowAuthor
+        ?.split(RegExp(r'\s+'))
+        .where((w) => w.length >= 3)
+        .toSet();
+
     try {
       final data = jsonDecode(body);
       if (data is! Map<String, dynamic>) return null;
@@ -129,10 +139,18 @@ class AuthorImageService {
       for (final page in entries) {
         final props = page['pageprops'];
         if (props is Map && props.containsKey('disambiguation')) continue;
+        final title = (page['title'] as String?) ?? '';
         if (requireAuthorKeywords) {
           final extract = (page['extract'] as String?) ?? '';
-          final title = (page['title'] as String?) ?? '';
           if (!_authorKeywordRe.hasMatch('$title $extract')) continue;
+        }
+        // Verify the page is about the right person: every significant word in
+        // the author's name must appear in the page title (case-insensitive).
+        // This prevents "Stephen King" from matching a page titled
+        // "King James Bible" or "Larry King (TV host)" for a different King.
+        if (authorWords != null && authorWords.isNotEmpty) {
+          final lowTitle = title.toLowerCase();
+          if (!authorWords.every((w) => lowTitle.contains(w))) continue;
         }
         final thumb = page['thumbnail'];
         if (thumb is Map && thumb['source'] is String) {
@@ -144,16 +162,81 @@ class AuthorImageService {
     return null;
   }
 
+  /// Returns true if the OpenLibrary author `olName` is the same person as
+  /// `targetName`. Accepts exact matches, partial containment (one name is a
+  /// substring of the other), and mismatches in prefix ordering (e.g. "J.R.R.
+  /// Tolkien" vs "Tolkien, J.R.R."). Rejects completely different names so
+  /// that OL namesakes don't pollute Layers 1-3.
+  static bool _olNameMatchesTarget(String? olName, String targetName) {
+    if (olName == null || olName.trim().isEmpty) return true; // no data, don't block
+    final a = normalizeAuthorName(olName).toLowerCase();
+    final b = normalizeAuthorName(targetName).toLowerCase();
+    if (a == b) return true;
+    if (a.contains(b) || b.contains(a)) return true;
+    // Allow if all significant words of either name appear in the other
+    final aWords = a.split(RegExp(r'[\s,\.]+'))
+        .where((w) => w.length >= 3)
+        .toSet();
+    final bWords = b.split(RegExp(r'[\s,\.]+'))
+        .where((w) => w.length >= 3)
+        .toSet();
+    if (aWords.isEmpty || bWords.isEmpty) return true;
+    final shared = aWords.intersection(bWords);
+    // At least half of the smaller name's words must match
+    final minLen = aWords.length < bWords.length ? aWords.length : bWords.length;
+    return shared.length >= (minLen / 2).ceil();
+  }
+
+  /// Returns true when an enwiki article title is a plausible match for
+  /// [authorName].
+  ///
+  /// Wikipedia sometimes stores an author's pen name or shortened form as the
+  /// enwiki sitelink (e.g. Wikidata stores "Premchand" for Munshi Premchand,
+  /// because that is the article title on English Wikipedia). We therefore
+  /// check the relationship bidirectionally:
+  ///   • All significant words of [authorName] appear in [enwikiTitle], OR
+  ///   • All significant words of [enwikiTitle] appear in [authorName].
+  ///
+  /// The second condition catches "Munshi Premchand" vs enwikiTitle "Premchand".
+  static bool _enwikiTitleMatchesAuthor(String enwikiTitle, String authorName) {
+    final lowTitle = enwikiTitle.toLowerCase();
+    final lowName = authorName.toLowerCase();
+    final titleWords = lowTitle
+        .split(RegExp(r'\s+'))
+        .where((w) => w.length >= 3)
+        .toList();
+    final authorWords = lowName
+        .split(RegExp(r'\s+'))
+        .where((w) => w.length >= 3)
+        .toList();
+    if (authorWords.isEmpty || titleWords.isEmpty) return true;
+    // All author words in title (strict original check).
+    if (authorWords.every((w) => lowTitle.contains(w))) return true;
+    // All title words in author name (handles redirect / pen-name titles).
+    if (titleWords.every((w) => lowName.contains(w))) return true;
+    return false;
+  }
+
   /// Picks the best matching OpenLibrary author key from `search/authors.json`.
   @visibleForTesting
   static String? pickBestOpenLibraryAuthorKey(String body, String targetName) {
+    final keys = pickBestOpenLibraryAuthorKeys(body, targetName);
+    return keys.isEmpty ? null : keys.first;
+  }
+
+  /// Returns up to [limit] OpenLibrary author keys ordered by relevance.
+  /// Callers should prefer the first key with authority IDs (Wikidata/ISNI).
+  @visibleForTesting
+  static List<String> pickBestOpenLibraryAuthorKeys(
+      String body, String targetName,
+      {int limit = 3}) {
     try {
       final data = jsonDecode(body);
-      if (data is! Map<String, dynamic>) return null;
+      if (data is! Map<String, dynamic>) return [];
       final docs = (data['docs'] as List<dynamic>? ?? [])
           .whereType<Map<String, dynamic>>()
           .toList();
-      if (docs.isEmpty) return null;
+      if (docs.isEmpty) return [];
 
       final lowTarget = normalizeAuthorName(targetName).toLowerCase();
       docs.sort((a, b) {
@@ -167,19 +250,26 @@ class AuthorImageService {
         return bWorks.compareTo(aWorks);
       });
 
-      final best = docs.first;
-      final bestName = normalizeAuthorName((best['name'] as String?) ?? '').toLowerCase();
-      // Reject completely unrelated names unless one contains the other.
-      if (bestName != lowTarget &&
-          !bestName.contains(lowTarget) &&
-          !lowTarget.contains(bestName)) {
-        return null;
+      final results = <String>[];
+      for (final doc in docs) {
+        if (results.length >= limit) break;
+        final docName =
+            normalizeAuthorName((doc['name'] as String?) ?? '').toLowerCase();
+        // Reject completely unrelated names unless one contains the other.
+        if (docName != lowTarget &&
+            !docName.contains(lowTarget) &&
+            !lowTarget.contains(docName)) {
+          continue;
+        }
+        final key = (doc['key'] as String?)?.trim();
+        if (key == null || key.isEmpty) continue;
+        final cleaned =
+            key.startsWith('/authors/') ? key.substring('/authors/'.length) : key;
+        if (cleaned.isNotEmpty) results.add(cleaned);
       }
-      final key = (best['key'] as String?)?.trim();
-      if (key == null || key.isEmpty) return null;
-      return key.startsWith('/authors/') ? key.substring('/authors/'.length) : key;
+      return results;
     } catch (_) {
-      return null;
+      return [];
     }
   }
 
@@ -400,25 +490,33 @@ class AuthorImageService {
     // 2. OpenLibrary for bio, Amazon ASIN fallback, and Wikidata/photo IDs
     final ol = await _lookupOpenLibraryAuthor(clean);
     if (ol != null) {
-      matchedName ??= ol.name;
-      asin ??= ol.amazonAsin;
-      description ??= ol.bio;
-      if (ol.wikidataId != null) {
+      final olNameOk = _olNameMatchesTarget(ol.name, clean);
+      if (olNameOk) {
+        matchedName ??= ol.name;
+        asin ??= ol.amazonAsin;
+        description ??= ol.bio;
+      }
+      if (olNameOk && ol.wikidataId != null) {
         final wd = await _fetchWikidataEntity(ol.wikidataId!);
         if (wd != null) {
           final info = _extractWikidataEntityInfo(wd);
           if (info.enwikiTitle != null) {
-            final summary = await _fetchWikipediaSummary(info.enwikiTitle!);
-            imageUrl ??= summary.thumbnail;
-            description ??= summary.extract;
+            if (_enwikiTitleMatchesAuthor(info.enwikiTitle!, clean)) {
+              final summary = await _fetchWikipediaSummary(info.enwikiTitle!);
+              imageUrl ??= summary.thumbnail;
+              description ??= summary.extract;
+              // The enwiki title is the right person: its Commons image is safe.
+              imageUrl ??= info.commonsUrl;
+            }
+          } else {
+            imageUrl ??= info.commonsUrl;
           }
-          imageUrl ??= info.commonsUrl;
         }
       }
-      if (imageUrl == null && ol.isni != null) {
-        imageUrl = await _lookupWikidataByIsni(ol.isni!);
+      if (imageUrl == null && olNameOk && ol.isni != null) {
+        imageUrl = await _lookupWikidataByIsni(ol.isni!, authorName: clean);
       }
-      if (imageUrl == null && ol.photoId != null) {
+      if (imageUrl == null && olNameOk && ol.photoId != null) {
         final candidate = 'https://covers.openlibrary.org/a/id/${ol.photoId}-M.jpg?default=false';
         if (await _urlExists(candidate)) imageUrl = candidate;
       }
@@ -509,13 +607,16 @@ class AuthorImageService {
     // Layer 1 & 2 & 3: OpenLibrary -> Wikidata QID / ISNI -> OpenLibrary Photo
     try {
       final ol = await _lookupOpenLibraryAuthor(cleanName);
-      if (ol != null) {
+      // Guard: reject the OL result if the returned author name is not the
+      // right person (e.g. a namesake with a different name entirely).
+      final olNameOk = ol == null || _olNameMatchesTarget(ol.name, cleanName);
+      if (ol != null && olNameOk) {
         if (ol.wikidataId != null) {
-          final url = await _imageFromWikidataQid(ol.wikidataId!);
+          final url = await _imageFromWikidataQid(ol.wikidataId!, authorName: cleanName);
           if (url != null) return (url: url, hadNetworkError: false);
         }
         if (ol.isni != null) {
-          final url = await _lookupWikidataByIsni(ol.isni!);
+          final url = await _lookupWikidataByIsni(ol.isni!, authorName: cleanName);
           if (url != null) return (url: url, hadNetworkError: false);
         }
         if (ol.photoId != null) {
@@ -553,6 +654,7 @@ class AuthorImageService {
         final thumb = parseSearchThumbnail(
           resp.body,
           requireAuthorKeywords: true,
+          authorName: cleanName,
         );
         if (thumb != null) return (url: thumb, hadNetworkError: false);
       } else if (resp.statusCode >= 500) {
@@ -646,18 +748,27 @@ class AuthorImageService {
     return Map<String, dynamic>.from(entities[qid] as Map);
   }
 
-  Future<String?> _imageFromWikidataQid(String qid) async {
+  Future<String?> _imageFromWikidataQid(String qid, {String? authorName}) async {
     final entity = await _fetchWikidataEntity(qid);
     if (entity == null) return null;
     final info = _extractWikidataEntityInfo(entity);
     if (info.enwikiTitle != null && info.enwikiTitle!.isNotEmpty) {
+      // If we know the author name, verify the Wikipedia article is the right person.
+      if (authorName != null && authorName.isNotEmpty) {
+        if (_enwikiTitleMatchesAuthor(info.enwikiTitle!, authorName)) {
+          final summary = await _fetchWikipediaSummary(info.enwikiTitle!);
+          if (summary.thumbnail != null) return summary.thumbnail;
+        }
+        // enwikiTitle doesn't match — do not fall through to commonsUrl.
+        return null;
+      }
       final summary = await _fetchWikipediaSummary(info.enwikiTitle!);
       if (summary.thumbnail != null) return summary.thumbnail;
     }
     return info.commonsUrl;
   }
 
-  Future<String?> _lookupWikidataByIsni(String isni) async {
+  Future<String?> _lookupWikidataByIsni(String isni, {String? authorName}) async {
     final cleanIsni = isni.replaceAll(RegExp(r'\s+'), '');
     if (cleanIsni.isEmpty) return null;
     final uri = Uri.https('www.wikidata.org', '/w/api.php', {
@@ -676,7 +787,7 @@ class AuthorImageService {
     if (results.isEmpty) return null;
     final qid = (results.first['title'] as String?)?.trim();
     if (qid == null || qid.isEmpty) return null;
-    return _imageFromWikidataQid(qid);
+    return _imageFromWikidataQid(qid, authorName: authorName);
   }
 
   Future<String?> _searchWikidataAuthorImage(String cleanName) async {
@@ -723,10 +834,24 @@ class AuthorImageService {
       if (!isWikidataAuthorEntity(entity)) continue;
       final info = _extractWikidataEntityInfo(entity);
       if (info.enwikiTitle != null && info.enwikiTitle!.isNotEmpty) {
-        final summary = await _fetchWikipediaSummary(info.enwikiTitle!);
-        if (summary.thumbnail != null) return summary.thumbnail;
+        // Verify the Wikipedia article title is about the right person.
+        // Wikidata labels can match non-author entities with the same name;
+        // the enwiki title is the most reliable identity signal we have here.
+        if (_enwikiTitleMatchesAuthor(info.enwikiTitle!, cleanName)) {
+          final summary = await _fetchWikipediaSummary(info.enwikiTitle!);
+          if (summary.thumbnail != null) return summary.thumbnail;
+        }
+        // The enwiki title does NOT match the searched author name, so this
+        // entity is a namesake — never fall through to its Commons image.
+        continue;
       }
-      if (info.commonsUrl != null) return info.commonsUrl;
+      // No enwiki sitelink at all: only trust the Commons image if the
+      // entity's own description clearly names the author.
+      final desc = info.description?.toLowerCase() ?? '';
+      final lowName = cleanName.toLowerCase();
+      if (info.commonsUrl != null && desc.contains(lowName)) {
+        return info.commonsUrl;
+      }
     }
     return null;
   }

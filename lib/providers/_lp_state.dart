@@ -55,6 +55,11 @@ mixin _StateMixin on ChangeNotifier {
   static const _rssHydrationCooldown = Duration(minutes: 10);
   Timer? _progressRefreshDebounce;
   Timer? _ebookSpotsSaveTimer;
+  // Periodic timer that pushes the actively-playing episode's live position
+  // into _localProgressOverrides so the episode list updates ~every 5 seconds
+  // during playback, without waiting for a server socket echo (which arrives
+  // every 20–60 s).
+  Timer? _liveProgressTimer;
   // Saved ebook places are only written once they have been read back, so
   // an early save can't replace them with a half-built list.
   bool _ebookSpotsLoaded = false;
@@ -115,6 +120,15 @@ mixin _StateMixin on ChangeNotifier {
   DateTime? _readerQuietAt;
   bool _socketSoftDisconnected = false;
   DateTime? _backgroundedAt;
+  /// The itemId currently open in the ebook reader, null when not reading.
+  String? _currentlyReadingItemId;
+  String? get currentlyReadingItemId => _currentlyReadingItemId;
+
+  /// The itemId that was most recently promoted to the front of the absorbing
+  /// queue by the ebook reader closing, so buildAbsorbingList can protect it
+  /// from being bumped to 2nd place by lastFinishedId.
+  String? _freshReadFrontKey;
+  String? get freshReadFrontKey => _freshReadFrontKey;
 
   Map<String, Map<String, dynamic>> _progressMap = {};
   final Map<String, double> _localProgressOverrides = {};

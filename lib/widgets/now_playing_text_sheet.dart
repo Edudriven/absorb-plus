@@ -230,8 +230,7 @@ class _NowPlayingTextSheetState extends State<NowPlayingTextSheet> {
                       child: Text(_zoneName(l, row.header!),
                           style: tt.labelLarge?.copyWith(
                               color: cs.onSurfaceVariant.withValues(alpha: 0.7),
-                              fontWeight: FontWeight.w600,
-                              letterSpacing: 0.5)),
+                              fontWeight: FontWeight.w600)),
                     );
                   }
                   final piece = row.piece!;

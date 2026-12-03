@@ -2018,6 +2018,7 @@ class SettingsScreenState extends State<SettingsScreen> {
     final serverVersion = auth.serverVersion?.trim();
     final serverAdmin = auth.isAdmin || auth.bookOrbitAdmin?.any == true;
     if (serverAdmin && serverVersion != null && serverVersion.isNotEmpty &&
+        !auth.backend.isDirectCloud &&
         !_serverUpdateCheckRunning && _serverUpdateCheckedFor != serverVersion) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _loadServerUpdate(serverVersion);

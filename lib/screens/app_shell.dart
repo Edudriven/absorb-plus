@@ -1083,6 +1083,18 @@ class _AppShellState extends State<AppShell>
       };
     }
 
+    // Block fullscreen when the card is in reading-only mode: the book has an
+    // ebook in progress but no audio progress and audio isn't actively playing.
+    // Opening the full player in this state shows audio-specific controls
+    // (chapters, play/pause, prev/next) that don't apply to a pure ebook read.
+    final ebookProg = lib.getEbookProgress(itemId);
+    final bookProgress = lib.getProgress(itemId);
+    final hasEbook = hasEbookFile(item);
+    final isEbookOnly = PlayerSettings.isEbookOnly(item);
+    final isReadingOnly = isEbookOnly ||
+        (hasEbook && ebookProg > 0 && bookProgress <= 0.001 && !_player.isPlaying);
+    if (isReadingOnly) return;
+
     _expandedIsOpen = true;
     _syncPlayerOnScreen();
     final nav = Navigator.of(context, rootNavigator: true);

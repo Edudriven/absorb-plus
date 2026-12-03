@@ -159,20 +159,21 @@ class _PageCurlLayerState extends State<PageCurlLayer> with SingleTickerProvider
     // it was taken hold of. The others take their time so the effect can be
     // seen.
     final off = _size.height > 0 ? 2 * _grabY / _size.height - 1 : 1.0;
-    _arc = curl ? _size.height * 0.16 * span * max(off.abs(), 0.3) * (off < 0 ? -1 : 1) : 0;
-    final full = curl ? 460 : 1150;
-    _anim.duration = Duration(milliseconds: (curl ? 140 : 150) + (full * span).round());
+    _arc = curl ? _size.height * 0.12 * span * max(off.abs(), 0.3) * (off < 0 ? -1 : 1) : 0;
+    final full = curl ? 250 : 1150;
+    _anim.duration = Duration(milliseconds: (curl ? 80 : 150) + (full * span).round());
     _anim.value = 0;
     setState(() => _settling = true);
     final done = _settled = Completer<void>();
     // A page let go of part way is already moving; one turned by a tap
-    // starts from rest.
+    // starts from rest. Both take off quickly: a page turned by hand snaps
+    // across rather than gliding.
     final moving = span < 0.97;
     final curve = !curl
         ? Curves.easeInOutSine
         : moving
             ? Curves.easeOutCubic
-            : const Cubic(0.45, 0.05, 0.3, 1.0);
+            : const Cubic(0.2, 0.9, 0.25, 1.0);
     unawaited(_anim.animateTo(1, curve: curve).then((_) => _landed(done)));
     return done.future;
   }
@@ -191,7 +192,7 @@ class _PageCurlLayerState extends State<PageCurlLayer> with SingleTickerProvider
     if (done == null || done.isCompleted || !_anim.isAnimating) return;
     final left = 1 - _anim.value;
     unawaited(_anim
-        .animateTo(1, duration: Duration(milliseconds: (40 + 180 * left).round()), curve: Curves.easeOut)
+        .animateTo(1, duration: Duration(milliseconds: (30 + 90 * left).round()), curve: Curves.easeOut)
         .then((_) => _landed(done)));
   }
 

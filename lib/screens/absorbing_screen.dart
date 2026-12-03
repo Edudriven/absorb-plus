@@ -267,6 +267,9 @@ class _AbsorbingScreenState extends State<AbsorbingScreen> {
   // Used during the slide-to-front animation so the user sees their book smoothly
   // slide to the beginning rather than the list instantly reordering underneath them.
   bool _suppressReorder = false;
+  // The last freshReadFrontKey we already jumped to page 0 for, so the
+  // reader-close promotion only triggers one jump per close.
+  String? _lastHandledFreshReadKey;
 
   // A book that starts playing travels up to the front of the row: it rides
   // above the other cards, the ones it passes slide over a place to make
@@ -755,6 +758,32 @@ class _AbsorbingScreenState extends State<AbsorbingScreen> {
     _lastSeenLibraryId = lib.selectedLibraryId;
     final dl = DownloadService();
     var books = _getAbsorbingBooks(lib);
+
+    // The ebook reader just closed: the read item was promoted to the front
+    // (freshReadFrontKey). If the carousel is not already showing it, glide
+    // to page 0 so the user lands on the book they were just reading instead
+    // of whatever card happens to sit at the previous page index.
+    final freshReadKey = lib.freshReadFrontKey;
+    if (freshReadKey != null &&
+        freshReadKey != _lastHandledFreshReadKey &&
+        books.isNotEmpty &&
+        _absorbingKey(books.first) == freshReadKey) {
+      _lastHandledFreshReadKey = freshReadKey;
+      final page = _livePage ?? _pageController.initialPage.toDouble();
+      if (page > 0.5) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_pageController.hasClients) return;
+          _pageController.animateToPage(
+            0,
+            duration: const Duration(milliseconds: 400),
+            curve: Curves.easeOutCubic,
+          );
+        });
+      }
+    } else if (freshReadKey == null) {
+      // Protection expired — allow the next reader close to trigger again.
+      _lastHandledFreshReadKey = null;
+    }
 
     // When offline, only show downloaded books — but always keep the
     // currently playing/casting item visible so controls remain accessible.

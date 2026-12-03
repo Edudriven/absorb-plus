@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import 'scoped_prefs.dart';
+import 'settings_sync_service.dart';
 
 /// Why a spot was kept.
 enum EbookSpotReason { closed, beforeJump, beforeSync }
@@ -62,7 +63,7 @@ class EbookHistory {
     double? progress,
     String? chapter,
   }) async {
-    if (!cfi.startsWith('epubcfi(')) return;
+    if (!cfi.startsWith('epubcfi(') && !cfi.startsWith('pdf:page:')) return;
     try {
       final list = await ScopedPrefs.getStringList(_key(itemId));
       if (list.isNotEmpty) {
@@ -79,6 +80,11 @@ class EbookHistory {
       ).toJson()));
       if (list.length > _max) list.removeRange(0, list.length - _max);
       await ScopedPrefs.setStringList(_key(itemId), list);
+      // Reading history lives only on the device, so settings sync is its
+      // only way to another one. Writing straight to prefs like this is
+      // invisible to the settings-changed notifier, so tell sync directly
+      // rather than leaving it to the periodic sweep.
+      SettingsSyncService().noteLocalChange();
       debugPrint('[EbookHistory] $itemId: kept ${reason.name} at '
           '${progress == null ? '?' : '${(progress * 100).toStringAsFixed(1)}%'}${title == null ? '' : ' ($title)'}');
     } catch (e) {

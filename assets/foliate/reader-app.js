@@ -48,14 +48,28 @@ view.addEventListener('load', (e) => {
   // is a fallback for Android; iOS WKWebView doesn't fire these reliably, so a
   // Flutter-side Listener handles taps there. A shared debounce stops both
   // paths from double-firing. Skips links/buttons and active text selections.
+  // Edge zones turn the page right here: sending the tap to Dart to have it
+  // call back into JS costs two WebView bridge round trips, which is most of
+  // the lag between the tap and the page moving. Center taps still go to
+  // Dart, which owns the reader chrome.
   try {
+    let lastEdgeTap = 0
     doc.addEventListener('click', (ev) => {
       const hit = ev.target?.closest && ev.target.closest('a, button')
       if (hit) return
       const sel = doc.defaultView?.getSelection?.()
       if (sel && String(sel).length > 0) return
       const w = doc.defaultView?.innerWidth || 0
-      const frac = w > 0 ? (ev.clientX / w) : 0.5
+      if (w <= 0) return
+      const frac = ev.clientX / w
+      if (frac < 0.25 || frac > 0.75) {
+        const now = performance.now()
+        if (now - lastEdgeTap < 250) return
+        lastEdgeTap = now
+        if (frac < 0.25) window.AbsorbReader.prev()
+        else window.AbsorbReader.next()
+        return
+      }
       post('onTap', { frac })
     }, false)
   } catch (e) {}

@@ -412,6 +412,23 @@ class BackupService {
       if (value != null && value.isNotEmpty) ebookAnnotations[itemId] = value;
     }
 
+    // Ebook reading history (scoped, keyed by itemId): the spots where each
+    // book was closed or jumped from. Device-only like the annotations, so the
+    // backup is its only way to another phone.
+    final ebookHistory = <String, List<String>>{};
+    final historyPrefix = '${scopePrefix}ebook_history_';
+    for (final key in prefs.getKeys()) {
+      if (!key.startsWith(historyPrefix)) continue;
+      try {
+        final stored = prefs.getStringList(key);
+        if (stored != null && stored.isNotEmpty) {
+          ebookHistory[key.substring(historyPrefix.length)] = stored;
+        }
+      } catch (_) {
+        continue; // keys that are not lists
+      }
+    }
+
     // E-reader appearance + behavior (scoped)
     final ereader = <String, dynamic>{
       'fontSize': await ScopedPrefs.getInt('ereader_fontSize'),
@@ -537,6 +554,7 @@ class BackupService {
       'librarySettings': librarySettings,
       'metadataOverrides': metadataOverrides,
       'ebookAnnotations': ebookAnnotations,
+      'ebookHistory': ebookHistory,
       'podcastBookmarks': podcastBookmarks,
       'ereader': ereader,
       if (navHold.isNotEmpty) 'navHold': navHold,
@@ -1114,6 +1132,46 @@ class BackupService {
     if (ebookAnnotations != null) {
       for (final entry in ebookAnnotations.entries) {
         await ScopedPrefs.setString('ebook_annotations_${entry.key}', entry.value as String);
+      }
+    }
+
+    // Ebook reading history (scoped, keyed by itemId). Merged rather than
+    // overwritten, so spots kept on this device since the file was written
+    // survive; deduped by spot cfi, ordered by time, capped at 100 per book
+    // (EbookHistory's own cap). Older backups without an 'ebookHistory' field
+    // simply skip this block.
+    final ebookHistory = data['ebookHistory'] as Map<String, dynamic>?;
+    if (ebookHistory != null) {
+      String historyCfi(String raw) {
+        try {
+          return (jsonDecode(raw) as Map<String, dynamic>)['cfi'] as String? ?? '';
+        } catch (_) {
+          return '';
+        }
+      }
+      int historyAt(String raw) {
+        try {
+          return ((jsonDecode(raw) as Map<String, dynamic>)['at'] as num?)?.toInt() ?? 0;
+        } catch (_) {
+          return 0;
+        }
+      }
+      for (final entry in ebookHistory.entries) {
+        final incoming = (entry.value as List<dynamic>?)?.whereType<String>().toList();
+        if (incoming == null || incoming.isEmpty) continue;
+        final key = 'ebook_history_${entry.key}';
+        final merged = (await ScopedPrefs.getStringList(key)).toList();
+        final seen = merged.map(historyCfi).where((c) => c.isNotEmpty).toSet();
+        for (final raw in incoming) {
+          final cfi = historyCfi(raw);
+          if (cfi.isEmpty || seen.contains(cfi)) continue;
+          seen.add(cfi);
+          merged.add(raw);
+        }
+        if (merged.isEmpty) continue;
+        merged.sort((a, b) => historyAt(a).compareTo(historyAt(b)));
+        if (merged.length > 100) merged.removeRange(0, merged.length - 100);
+        await ScopedPrefs.setStringList(key, merged);
       }
     }
 

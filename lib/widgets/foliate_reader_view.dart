@@ -67,6 +67,14 @@ class _FoliateReaderViewState extends State<FoliateReaderView> with WidgetsBindi
   String? _cfi;
   double _progress = 0;
   String? _tocLabel;
+
+  /// Progress readout for the bottom bar. Relocates fire on every page turn;
+  /// pushing them through a notifier (instead of setState) keeps the whole
+  /// stack - the WebView included - from rebuilding on each turn.
+  late final ValueNotifier<({double progress, String? tocLabel})> _hud =
+      ValueNotifier((progress: _progress, tocLabel: _tocLabel));
+  void _updateHud() =>
+      _hud.value = (progress: _progress, tocLabel: _tocLabel);
   List<_TocItem> _toc = [];
   bool _showControls = true;
 
@@ -115,6 +123,7 @@ class _FoliateReaderViewState extends State<FoliateReaderView> with WidgetsBindi
     _volumeNav.detach();
     _setFullscreen(false);
     _flushProgress();
+    _hud.dispose();
     _server.stop();
     super.dispose();
   }
@@ -216,13 +225,13 @@ class _FoliateReaderViewState extends State<FoliateReaderView> with WidgetsBindi
       if (_firstRelocate) { _firstRelocate = false; _log('first onRelocate cfi=${cfi != null}'); }
       final frac = (data['fraction'] as num?)?.toDouble();
       final label = data['tocLabel'] as String?;
-      if (mounted) {
-        setState(() {
-          if (cfi != null) _cfi = cfi;
-          if (frac != null) _progress = frac.clamp(0.0, 1.0);
-          _tocLabel = label;
-        });
-      }
+      // No setState: only the bottom-bar readout shows these, via [_hud],
+      // and rebuilding the stack (webview included) on every turn is what
+      // made turns feel heavy.
+      if (cfi != null) _cfi = cfi;
+      if (frac != null) _progress = frac.clamp(0.0, 1.0);
+      _tocLabel = label;
+      _updateHud();
       if (cfi != null && frac != null) _syncProgress(cfi, frac);
       return null;
     });
@@ -282,9 +291,12 @@ class _FoliateReaderViewState extends State<FoliateReaderView> with WidgetsBindi
 
   /// Shared tap handler: left quarter = previous page, right quarter = next,
   /// center = toggle the reader chrome. [frac] is the tap's x position 0..1.
+  /// Edge taps from the webview turn the page in JS now (see reader-app.js);
+  /// this Dart path is the iOS one, and still debounced against a double
+  /// fire of the same tap.
   void _readerTapAt(double frac) {
     final now = DateTime.now();
-    if (now.difference(_lastTap).inMilliseconds < 350) return;
+    if (now.difference(_lastTap).inMilliseconds < 180) return;
     _lastTap = now;
     if (frac < 0.25) {
       _controller?.evaluateJavascript(source: 'window.AbsorbReader.prev();');
@@ -410,7 +422,6 @@ class _FoliateReaderViewState extends State<FoliateReaderView> with WidgetsBindi
         ),
       );
     } else {
-      final pct = (_progress * 100).round();
       body = Stack(
         children: [
           Positioned.fill(
@@ -508,17 +519,24 @@ class _FoliateReaderViewState extends State<FoliateReaderView> with WidgetsBindi
                     top: false,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                      child: Row(children: [
-                        if (_tocLabel != null && _tocLabel!.isNotEmpty)
-                          Expanded(
-                            child: Text(_tocLabel!, maxLines: 1, overflow: TextOverflow.ellipsis,
-                                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-                          )
-                        else
-                          const Spacer(),
-                        const SizedBox(width: 12),
-                        Text('$pct%', style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-                      ]),
+                      child: ValueListenableBuilder<({double progress, String? tocLabel})>(
+                        valueListenable: _hud,
+                        builder: (ctx, hud, _) {
+                          final toc = hud.tocLabel;
+                          final pct = (hud.progress * 100).round();
+                          return Row(children: [
+                            if (toc != null && toc.isNotEmpty)
+                              Expanded(
+                                child: Text(toc, maxLines: 1, overflow: TextOverflow.ellipsis,
+                                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+                              )
+                            else
+                              const Spacer(),
+                            const SizedBox(width: 12),
+                            Text('$pct%', style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+                          ]);
+                        },
+                      ),
                     ),
                   ),
                 ),

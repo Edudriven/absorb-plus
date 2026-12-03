@@ -17,6 +17,7 @@ import '../l10n/app_localizations.dart';
 import '../providers/library_provider.dart';
 import 'adaptive_modal.dart';
 import 'overlay_toast.dart';
+import '../utils/devanagari_text.dart';
 import '../utils/share_origin.dart';
 
 /// Card shapes offered for a shared quote, as width/height.
@@ -490,18 +491,26 @@ class _QuoteCard extends StatelessWidget {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(
-                      '"$quote"',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontFamily: 'serif',
-                        fontStyle: FontStyle.italic,
-                        color: _ink,
-                        fontSize: _quoteSize(w),
-                        height: 1.34,
-                        shadows: shadow,
-                      ),
-                    ),
+                    Builder(builder: (context) {
+                      final displayQuote = normalizeHighlightText(quote);
+                      final isDeva = RegExp(r'[\u0900-\u097F]').hasMatch(displayQuote);
+                      return Text(
+                        '"$displayQuote"',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontFamily: isDeva ? 'NotoSerifDevanagari' : 'serif',
+                          fontFamilyFallback: isDeva
+                              ? const ['Roboto', 'NotoSansDevanagari']
+                              : const ['NotoSerifDevanagari', 'NotoSansDevanagari'],
+                          fontStyle: isDeva ? FontStyle.normal : FontStyle.italic,
+                          letterSpacing: isDeva ? 0.0 : null,
+                          color: _ink,
+                          fontSize: _quoteSize(w),
+                          height: 1.34,
+                          shadows: shadow,
+                        ),
+                      );
+                    }),
                     if (title.isNotEmpty || detail.isNotEmpty)
                       SizedBox(height: w * 0.06),
                     if (title.isNotEmpty)

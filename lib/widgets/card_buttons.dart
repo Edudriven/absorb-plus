@@ -1863,6 +1863,9 @@ class CardActionDelegate {
   final bool isEbookEpub;
   final bool hasEbook;
   final bool isReadingOnly;
+  /// A dual book (audio + EPUB, both with progress): the More menu keeps both
+  /// reading entries reachable so the user can switch modes any time.
+  final bool readAlongHybrid;
   final VoidCallback? onEbookTap;
   final VoidCallback? onFindInEbookTap;
   final VoidCallback? onReadAlongTap;
@@ -1899,6 +1902,7 @@ class CardActionDelegate {
     this.isEbookEpub = false,
     this.hasEbook = false,
     this.isReadingOnly = false,
+    this.readAlongHybrid = false,
     this.onEbookTap,
     this.onFindInEbookTap,
     this.onReadAlongTap,
@@ -2595,12 +2599,25 @@ class CardActionDelegate {
 
   void showMoreMenu(Color accent, TextTheme tt) {
     final count = visibleButtonCount;
-    final overflowIds = isReadingOnly
+    var overflowIds = isReadingOnly
         ? const ['details', 'notes']
         : _shownOrder
             .skip(count)
             .where((id) => id != '_more' && (showChaptersAction || id != 'chapters'))
             .toList();
+    // On a dual book, whichever reading mode the pill took last, the other
+    // stays a tap away: the More sheet always carries Read (the ebook entry)
+    // and Read Along (the lyrics entry relabelled). They may already sit there
+    // as overflow buttons, so only the missing ones are appended.
+    if (readAlongHybrid && !isReadingOnly) {
+      final readAlongAvailable =
+          _readAlongInstead && (!AppPlatform.isTv || _narratedEbook);
+      overflowIds = [
+        ...overflowIds,
+        if (readAlongAvailable && !overflowIds.contains('lyrics')) 'lyrics',
+        if (!overflowIds.contains('ebook')) 'ebook',
+      ];
+    }
     showAdaptiveActionMenu(
       context: context,
       desktopWidth: 520,

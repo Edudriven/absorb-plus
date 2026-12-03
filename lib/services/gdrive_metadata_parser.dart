@@ -1089,13 +1089,38 @@ class GDriveMetadataParser {
       }
 
       if (enc == 0) {
+        // ID3v2.3 declares enc 0 as Latin-1, but many taggers actually write
+        // UTF-8 into it - that's how Hindi/Devanagari titles arrive. Try
+        // strict UTF-8 first; only when that fails do we decide between a
+        // lenient UTF-8 decode and Latin-1.
         try {
           final asUtf8 = utf8.decode(bytes);
           if (asUtf8.runes.any((r) => r > 127)) {
             return asUtf8.replaceAll('\x00', '').trim();
           }
-        } catch (_) {}
-        return latin1.decode(bytes).replaceAll('\x00', '').trim();
+          return latin1.decode(bytes).replaceAll('\x00', '').trim();
+        } catch (_) {
+          // Not valid UTF-8. If the bytes contain well-formed multi-byte
+          // sequences, the data is UTF-8 in spirit (e.g. a Devanagari title
+          // with one stray bad byte); decoding it as Latin-1 would turn the
+          // whole string into mojibake, so decode leniently instead and keep
+          // the readable characters. Pure single-byte/Latin-1 data has no
+          // such sequences and still goes to Latin-1.
+          if (_hasUtf8MultibyteSequence(bytes)) {
+            final lenient = utf8
+                .decode(bytes, allowMalformed: true)
+                .replaceAll('\x00', '')
+                .trim();
+            final replacements =
+                lenient.runes.where((r) => r == 0xFFFD).length;
+            final readable =
+                lenient.runes.where((r) => r > 127 && r != 0xFFFD).length;
+            if (readable > 0 && replacements <= readable) {
+              return lenient;
+            }
+          }
+          return latin1.decode(bytes).replaceAll('\x00', '').trim();
+        }
       }
 
       return utf8
@@ -1110,6 +1135,33 @@ class GDriveMetadataParser {
         return '';
       }
     }
+  }
+
+  /// True if [bytes] contains at least one well-formed multi-byte UTF-8
+  /// sequence (lead byte followed by the right number of continuation
+  /// bytes). Used to tell "UTF-8 with a stray bad byte" (Hindi tag written
+  /// as UTF-8) apart from genuine Latin-1 / single-byte data.
+  static bool _hasUtf8MultibyteSequence(Uint8List bytes) {
+    for (var i = 0; i < bytes.length; i++) {
+      final b = bytes[i];
+      int len;
+      if (b >= 0xC2 && b <= 0xDF) {
+        len = 1;
+      } else if (b >= 0xE0 && b <= 0xEF) {
+        len = 2;
+      } else if (b >= 0xF0 && b <= 0xF4) {
+        len = 3;
+      } else {
+        continue;
+      }
+      if (i + len >= bytes.length) continue;
+      var ok = true;
+      for (var j = 1; j <= len; j++) {
+        if (bytes[i + j] & 0xC0 != 0x80) ok = false;
+      }
+      if (ok) return true;
+    }
+    return false;
   }
 
   static Uint8List? _extractApic(Uint8List data) {

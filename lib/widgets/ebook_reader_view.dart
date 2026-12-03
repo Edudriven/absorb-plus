@@ -1,4 +1,5 @@
 import '../utils/app_platform.dart';
+import '../utils/devanagari_text.dart';
 import 'expressive.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -202,6 +203,20 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
   int _chapterPageTotal = 0;
   String? _currentChapterTitle;
 
+  /// Page/progress HUD, updated on every relocate without rebuilding this
+  /// (very large) widget: only the small top bar listens to it.
+  late final ValueNotifier<({double progress, int page, int total, String? chapter})>
+      _hud = ValueNotifier((progress: _progress, page: _chapterPage,
+          total: _chapterPageTotal, chapter: _currentChapterTitle));
+  void _updateHud() {
+    _hud.value = (progress: _progress, page: _chapterPage,
+        total: _chapterPageTotal, chapter: _currentChapterTitle);
+  }
+
+  /// Whether the page being read holds a bookmark. Driven by relocations, so
+  /// it lives on a notifier rather than relying on a whole-viewer rebuild.
+  late final ValueNotifier<bool> _bookmarkHere = ValueNotifier(false);
+
   // Annotations
   final _annotationService = EbookAnnotationService();
   List<EbookAnnotation> _annotations = [];
@@ -226,6 +241,13 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
   DateTime? _touchDownAt;
   double? _ptrDownX;
   double? _ptrDownY;
+  // Pointer-down timestamp, to tell a long press (text selection) from a tap.
+  DateTime? _ptrDownTime;
+  // Last moment the WebView reported a text selection existing or starting;
+  // a tap arriving right after that is the finger leaving a selection.
+  DateTime? _lastSelectionAt;
+  // True while the WebView holds an active text selection.
+  bool get _hasSelection => _selectionText != null;
 
   // Key to force-rebuild EpubViewer when layout mode changes
   int _viewerKey = 0;
@@ -496,6 +518,8 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
   String _barAction = 'speed';
   // Held from initState so dispose can lift the quiet without a context read.
   late final LibraryProvider _quietLib;
+  // The library instance for throttled progress applies (see _syncProgress).
+  LibraryProvider? _readerLib;
 
   @override
   void initState() {
@@ -516,6 +540,7 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
     });
     _epubController = EpubController();
     _quietLib = context.read<LibraryProvider>();
+    _readerLib = _quietLib;
     _quietLib.setReaderQuiet(true);
     _loadInitialLocation();
     // A settings read failure must not stop the book from opening - fall back
@@ -867,7 +892,16 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
             : shown.map((s) => s.text).join('  ');
     final key = waiting ? 'wait' : _sentenceAtEnd ? 'end' : '$_sentenceSection:$_sentenceIndex';
     final palette = _resolvePalette(context);
-    final family = _font.family.isEmpty ? 'inherit' : _font.family;
+    // For the sentence overlay, include the Devanagari fallback names in the
+    // family stack so Hindi text in read-along mode uses Noto glyphs.
+    final String family;
+    if (_font.family.isEmpty) {
+      family = 'inherit';
+    } else if (_font.downloadable) {
+      family = '"${_font.family}", $kDevanagariStack';
+    } else {
+      family = _font.family;
+    }
     String css(Color c) => 'rgba(${(c.r * 255).round()},${(c.g * 255).round()},'
         '${(c.b * 255).round()},${c.a.toStringAsFixed(2)})';
     final opts = {
@@ -978,11 +1012,10 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
     );
   }
 
-  /// A turn asked for by tap or key. With no selection toolbar up, any
-  /// selection the page still holds is stale (a mouse leaves one behind
-  /// where a finger would not) and the viewer would refuse the turn for it.
+  /// A turn asked for by tap or key. A stale selection is dropped inside the
+  /// WebView's own turn call now (EpubController.turnPage), not with a
+  /// separate round trip beforehand.
   void _turnByUser(bool forward) {
-    if (_selectionCfi == null) _epubController?.clearSelection();
     _turnPage(forward);
   }
 
@@ -1044,6 +1077,9 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
         unawaited(_narrationCarryReadingSpot());
         if (_logReading) unawaited(_sendReadingTime());
       }
+      // A process kill can't lose the last pages read: send whatever the
+      // progress throttle is still holding.
+      _flushEbookPush();
       _readerActive = false;
       // Following along costs transcription and a WebView call several times
       // a second, and nobody is reading a page they can't see.
@@ -1245,16 +1281,21 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
 
   /// Inject (or clear) the @font-face for the selected font as a base64 data
   /// URI, so a downloaded woff2 renders inside the WebView on iOS and Android.
+  /// Also injects bundled Noto Devanagari @font-face rules (unicode-range
+  /// restricted to U+0900–097F) so Hindi/Marathi text always has clean glyphs
+  /// regardless of which Latin font the reader has chosen.
   Future<void> _applyFontFace() async {
     final font = _font;
-    String css = '';
+    final devaCss = await ReaderFontService().devanagariAtFontFaceCss();
+    final buf = StringBuffer(devaCss);
     if (font.downloadable) {
       final b64 = await ReaderFontService().base64Woff2(font.id);
       if (b64 != null) {
-        css = '@font-face{font-family:"${font.family}";'
-            'src:url(data:font/woff2;base64,$b64) format("woff2");font-display:swap;}';
+        buf.write('@font-face{font-family:"${font.family}";'
+            'src:url(data:font/woff2;base64,$b64) format("woff2");font-display:swap;}');
       }
     }
+    final css = buf.toString();
     await _epubController?.webViewController?.evaluateJavascript(
         source: "if(window.__absorbApplyFont){window.__absorbApplyFont('$css');}");
   }
@@ -1294,6 +1335,7 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
       _didLoadRescue = false;
       _didInitViewer = false;
     });
+    _updateHud();
     await (await SharedPreferences.getInstance()).setBool(_kScroll, on);
   }
 
@@ -1421,6 +1463,19 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
   }
 
   Widget _barButton(String id, Color fg, Color accent) {
+    if (id == 'bookmark') {
+      // Turned onto a bookmarked page: the state changes without a widget
+      // rebuild now that relocations don't setState the whole viewer, so the
+      // icon listens for itself.
+      return ValueListenableBuilder<bool>(
+        valueListenable: _bookmarkHere,
+        builder: (context, has, _) => IconButton(
+          icon: Icon(_barButtonIcon(id), color: has ? accent : fg),
+          tooltip: _barButtonLabel(AppLocalizations.of(context)!, id),
+          onPressed: () => _runBarButton(id),
+        ),
+      );
+    }
     final button = IconButton(
       icon: Icon(_barButtonIcon(id), color: _barButtonLit(id) ? accent : fg),
       // No tooltip on auto scroll: its long press opens the sleep timer.
@@ -1470,7 +1525,12 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
       textRule['text-align-last'] = 'left !important';
     }
     if (font.family.isNotEmpty) {
-      final fam = font.downloadable ? '"${font.family}"' : font.family;
+      // For downloadable fonts the primary family name is quoted; append the
+      // Devanagari fallback stack so Hindi/Marathi runs in Noto rather than
+      // whatever the WebView resolves to by default.
+      final fam = font.downloadable
+          ? '"${font.family}", $kDevanagariStack'
+          : font.family;
       body['font-family'] = '$fam !important';
       textRule['font-family'] = '$fam !important';
     }
@@ -1491,7 +1551,21 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
         // Calibre conversions often set their paragraphs in <div>s.
         if (_paragraphSpacing >= 0)
           'p, div.absorb-p': {'margin-top': '0 !important', 'margin-bottom': '${_paragraphSpacing}em !important'},
-        if (!_alignLeft) '.absorb-p': {'text-align': 'justify !important'},
+        // Justify Latin text. For Devanagari, justification splits matras and
+        // conjunct consonants because the browser inserts inter-word space
+        // rather than tracking the whole cluster.  letter-spacing: 0 prevents
+        // the browser from adding tracking inside ligature clusters; the
+        // :lang(hi) override falls back to left-align for Hindi paragraphs.
+        if (!_alignLeft) '.absorb-p': {
+          'text-align': 'justify !important',
+          'letter-spacing': '0 !important',
+        },
+        // Devanagari paragraphs: left-align is safer than justify because the
+        // current WebView (Chromium) cannot split Devanagari at intra-word
+        // boundaries without breaking matras.
+        if (!_alignLeft) '.absorb-p:lang(hi), .absorb-p:lang(mr), .absorb-p:lang(ne), .absorb-p:lang(sa)': {
+          'text-align': 'left !important',
+        },
       },
     );
   }
@@ -1604,6 +1678,13 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
     _pendingTapAction?.cancel();
     _curlShotTimer?.cancel();
     _controlsHideTimer?.cancel();
+    _hud.dispose();
+    _bookmarkHere.dispose();
+    _markRepaintTimer?.cancel();
+    _ebookPushTimer?.cancel();
+    // The spot may have been throttled by [_syncProgress]; make sure the last
+    // page read goes out before the reader is gone.
+    _flushEbookPush();
     // Restore system UI when leaving
     _setFullscreen(false);
     super.dispose();
@@ -1671,6 +1752,39 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
   DateTime _lastReaderTap = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _pendingTapAction;
   DateTime? _highlightTapAt;
+  // The last tap the Flutter pointer listener carried, and the last one that
+  // showed the controls. One physical tap reaches this widget by up to three
+  // roads (the pointer listener, the WebView touch callback and the injected
+  // click listener), so the duplicates of a single tap are told apart from a
+  // real second tap by which road they took, not by a blanket time window.
+  DateTime? _lastPtrTapAt;
+  DateTime? _lastMenuTapAt;
+
+  /// The part of a CFI before the "!" names the spine section ("epubcfi(/6/14").
+  /// Two CFIs sharing it are in the same chapter.
+  String? _sectionPrefixOf(String? cfi) {
+    if (cfi == null) return null;
+    final bang = cfi.indexOf('!');
+    if (bang <= 0) return null;
+    return cfi.substring(0, bang);
+  }
+
+  /// A tap on a highlight lands in [_onHighlightTapped] a beat after the
+  /// reader's own tap event, so a page turn on that page must wait for the
+  /// mark's click to arrive first. That wait only makes sense on a page that
+  /// is in a spine section holding a highlight; everywhere else it was pure
+  /// latency on every page turn.
+  bool _highlightCouldBeTapped() {
+    final highlights = _annotations
+        .where((a) => a.type == AnnotationType.highlight)
+        .map((a) => a.cfi)
+        .toList();
+    final prefix = _sectionPrefixOf(_currentCfi);
+    // Unknown page or an odd highlight CFI: keep the safe wait.
+    if (prefix == null) return highlights.isNotEmpty;
+    return highlights.any((c) =>
+        _sectionPrefixOf(c) == null || _sectionPrefixOf(c) == prefix);
+  }
 
   /// Shared tap handler: left quarter = previous page, right quarter = next,
   /// center = toggle controls, or whatever the tap grid says. [frac] and [fy]
@@ -1682,6 +1796,22 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
   /// cancel. No highlights, no added latency.
   void _readerTapAt(double frac, double fy, String source) {
     _wakeScreenAgain();
+    // While text is selected, a tap on the page dismisses the selection; it
+    // never turns the page, or lifting a long-press on edge text would flip
+    // the page under the reader's finger. The same goes for a tap arriving
+    // just as a selection started (the selectionchange event trails the
+    // pointer-up by a beat).
+    if (_hasSelection) {
+      debugPrint('[ReaderTap] selection active, clearing instead of turning');
+      _dismissSelection();
+      return;
+    }
+    final lastSel = _lastSelectionAt;
+    if (lastSel != null &&
+        DateTime.now().difference(lastSel).inMilliseconds < 800) {
+      debugPrint('[ReaderTap] selection just started, ignoring tap');
+      return;
+    }
     // While auto scroll runs, the in-WebView pad owns taps: pause, resume and
     // press-and-hold to stop. This Listener sees raw pointers regardless of the
     // platform view, so without this it turned pages under the blind. The tap
@@ -1689,8 +1819,24 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
     // turned the page beneath it on e-ink readers.
     if (_autoScroll || _editingTapZones) return;
     final now = DateTime.now();
+    // One physical tap arrives as pointer-up, a WebView touch callback and an
+    // injected click, within a few hundred milliseconds of each other. The
+    // pointer listener sees every tap first, so anything else arriving soon
+    // after a pointer tap is the same tap, not a new one; a real double tap
+    // always has its own pointer event and goes through.
+    if (source == 'flutterPtr') {
+      _lastPtrTapAt = now;
+    } else if (_lastPtrTapAt != null &&
+        now.difference(_lastPtrTapAt!).inMilliseconds < 350) {
+      debugPrint('[ReaderTap] DUPLICATE frac=${frac.toStringAsFixed(2)} src=$source after a pointer tap');
+      return;
+    }
     final sinceMs = now.difference(_lastReaderTap).inMilliseconds;
-    if (sinceMs < 350) {
+    // Whatever roads are left (touch-only devices, a missed pointer event)
+    // still need the duplicates of one tap merged; 90ms covers the spread
+    // between them without swallowing a quick second tap, which a 180ms+
+    // window did - the second tap of a double tap vanished.
+    if (sinceMs < 90) {
       debugPrint('[ReaderTap] DEBOUNCED frac=${frac.toStringAsFixed(2)} src=$source since=${sinceMs}ms');
       return;
     }
@@ -1699,10 +1845,15 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
     // the controls. Edge taps turn pages during read along too; the page then
     // stops following the narration until you go back to it.
     final action = _scroll ? 'menu' : _tapZones.actionAt(frac, fy);
+    // A double tap on a menu square would flash the controls up and straight
+    // back down; one press is enough.
+    if (action == 'menu') {
+      final lastMenu = _lastMenuTapAt;
+      _lastMenuTapAt = now;
+      if (lastMenu != null && now.difference(lastMenu).inMilliseconds < 400) return;
+    }
     debugPrint('[ReaderTap] frac=${frac.toStringAsFixed(2)},${fy.toStringAsFixed(2)} src=$source -> $action ctrl=${_epubController != null}');
-    final hasHighlights =
-        _annotations.any((a) => a.type == AnnotationType.highlight);
-    if (!hasHighlights) {
+    if (!_highlightCouldBeTapped()) {
       _commitReaderTap(action);
       return;
     }
@@ -1738,7 +1889,13 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
     if (c == null) return;
     if (_curlOn && _curling && _curlDragForward == null && !_curlDragReady) {
       // Quick taps each get their own turn: this one hurries along, and the
-      // next plays right after it rather than jumping the page.
+      // next plays right after it rather than jumping the page. A tap against
+      // the direction already waiting clears the queue - the reader's latest
+      // intent plays next, never a stack of turns both ways that makes the
+      // page turn one way and then snap back.
+      if (_pendingTurns.isNotEmpty && _pendingTurns.last != forward) {
+        _pendingTurns.clear();
+      }
       if (_pendingTurns.length < 3) _pendingTurns.add(forward);
       _curl.hurry();
       return;
@@ -1746,7 +1903,7 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
     if (!_curlOn || _curling) {
       // A turn in the middle of a drag stops it and turns at once.
       if (_curling) _stopCurl();
-      forward ? c.next() : c.prev();
+      c.turnPage(forward: forward);
       return;
     }
     final run = ++_curlRun;
@@ -1755,7 +1912,7 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
       final shot = (fresh ? null : _readyCurlShot) ?? await _pictureOfPage();
       if (run != _curlRun) return;
       if (shot == null) {
-        forward ? c.next() : c.prev();
+        c.turnPage(forward: forward);
         return;
       }
       final origin = _turnOrigin(forward);
@@ -1763,7 +1920,7 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
         _curl.show(shot, origin: origin, grabY: origin.dy);
         await WidgetsBinding.instance.endOfFrame;
         if (run != _curlRun) return;
-        forward ? c.next() : c.prev();
+        c.turnPage(forward: forward);
         await _settleCurl(away: true);
       } else {
         final prev = await _turnUnderCurl(c, forward: false, cover: shot, run: run);
@@ -1812,12 +1969,12 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
   /// Turns the real page while a picture covers it, and waits for it to land.
   Future<bool> _turnUnderCover(EpubController c, bool forward, int run) async {
     final landed = _curlLanded = Completer<bool>();
-    forward ? c.next() : c.prev();
+    c.turnPage(forward: forward);
     final moved = await landed.future.timeout(const Duration(milliseconds: 700), onTimeout: () => false);
     if (identical(_curlLanded, landed)) _curlLanded = null;
     if (!moved || run != _curlRun) return false;
     // Let the page paint before it is pictured.
-    await Future.delayed(const Duration(milliseconds: 40));
+    await Future.delayed(const Duration(milliseconds: 24));
     return run == _curlRun;
   }
 
@@ -1846,7 +2003,7 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
   void _queueCurlShot() {
     if (!_curlOn) return;
     _curlShotTimer?.cancel();
-    _curlShotTimer = Timer(const Duration(milliseconds: 300), () async {
+    _curlShotTimer = Timer(const Duration(milliseconds: 220), () async {
       if (!mounted || _curling || !_curlOn) return;
       final cfi = _currentCfi;
       final shot = await _pictureOfPage();
@@ -1926,14 +2083,14 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
     if (run != _curlRun) return;
     if (shot == null) {
       _endCurl();
-      forward ? c.next() : c.prev();
+      c.turnPage(forward: forward);
       return;
     }
     if (forward || _revealsUnder) {
       _curl.show(shot, grabY: start.dy, origin: start);
       await WidgetsBinding.instance.endOfFrame;
       if (run != _curlRun) return;
-      forward ? c.next() : c.prev();
+      c.turnPage(forward: forward);
     } else {
       final prev = await _turnUnderCurl(c, forward: false, cover: shot, run: run);
       if (run != _curlRun) return;
@@ -2030,6 +2187,12 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
             var win = e.view || window;
             var sel = win.getSelection ? win.getSelection() : null;
             if (sel && String(sel).length > 0) return; // selecting text, not a tap
+            // The parent iframe's selection matters too (long-press select
+            // can live on window while the event targets the document).
+            try {
+              if (window.parent && window.parent.getSelection &&
+                  String(window.parent.getSelection()).length > 0) return;
+            } catch(err2){}
             var w = win.innerWidth || window.innerWidth;
             if (!w) return;
             var cx = (e.clientX != null) ? e.clientX
@@ -2046,10 +2209,42 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
             // Track the touch start and whether the gesture became a drag, so a
             // swipe doesn't fall through to a center-tap (menu toggle) on release.
             var _tsx=null,_tsy=null,_dragged=false;
+            var _downAt=0;
+            var _selAt=0;
+            doc.addEventListener('selectionchange', function(){
+              try {
+                var s = doc.getSelection ? doc.getSelection() : null;
+                if (s && String(s).length > 0) { _selAt = Date.now(); window.__absorbSelAt = _selAt; }
+              } catch(e){}
+            }, true);
+            function hasActiveSelection(){
+              try {
+                var s = doc.getSelection ? doc.getSelection() : null;
+                if (s && String(s).trim().length > 0) return true;
+                if (window.getSelection && String(window.getSelection()).trim().length > 0) return true;
+                try {
+                  if (window.parent && window.parent.getSelection &&
+                      String(window.parent.getSelection()).trim().length > 0) return true;
+                } catch(e){}
+              } catch(e){}
+              return false;
+            }
+            function selectionJustStarted(){
+              var recent = Math.max(_selAt, window.__absorbSelAt || 0);
+              return recent && Date.now() - recent < 800;
+            }
+            // One physical tap arrives as touchend + pointerup + click. The
+            // first of them carries the tap; a click that trails a touch is
+            // always the same tap, however late the WebView sends it, so it
+            // is dropped by where it came from rather than by a time window
+            // that also ate the second tap of a real double tap.
+            var _sentAt=0,_touchAt=0;
             doc.addEventListener('touchstart',function(e){
-              if(e.touches.length===1){_tsx=e.touches[0].clientX;_tsy=e.touches[0].clientY;_dragged=false;}
+              if(e.touches.length===1){_tsx=e.touches[0].clientX;_tsy=e.touches[0].clientY;_dragged=false;_downAt=Date.now();}
               else{_tsx=null;}
             },{passive:true});
+            doc.addEventListener('pointerdown',function(){ _downAt=Date.now(); },true);
+            doc.addEventListener('mousedown',function(){ _downAt=Date.now(); },true);
             // In scroll mode nothing moves sideways, and a listener that can
             // cancel makes every scroll wait on this script.
             var scrolled=document.body.classList.contains('absorb-scrolled');
@@ -2060,8 +2255,20 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
               // Swallow horizontal drags so epub.js can't partially scroll the column.
               if(dx>dy&&!scrolled)e.preventDefault();
             },{passive:scrolled});
+            doc.addEventListener('touchend',function(){ _touchAt=Date.now(); },{passive:true,capture:true});
             function onTapGuarded(e,kind){
               if(_dragged){ if(kind==='touchend')_dragged=false; return; }
+              var now=Date.now();
+              // A long press (>=260ms) selected a word; lifting the finger is
+              // not a page-turn tap.
+              if(_downAt && now-_downAt>=260){ _downAt=0; return; }
+              // An active or just-started text selection means the gesture is
+              // about selecting, not tapping.
+              if(hasActiveSelection() || selectionJustStarted()) return;
+              // A click is the tail of a touch tap; on a mouse it is the tap.
+              if(kind==='click'&&_touchAt&&now-_touchAt<600)return;
+              if(now-_sentAt<60)return;
+              _sentAt=now;
               onTap(e,kind);
             }
             doc.addEventListener('click', function(e){ onTapGuarded(e,'click'); }, true);
@@ -2289,33 +2496,24 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
       unawaited(DownloadService().saveOtherAccountReadingSpot(widget.itemId, cfi, progress));
       return;
     }
-    final auth = context.read<AuthProvider>();
-    final api = auth.apiService;
+    final api = _ebookPushApi ?? context.read<AuthProvider>().apiService;
     if (api == null) return;
     _ebookPushApi = api;
-    context.read<LibraryProvider>().applyLocalEbookProgress(
-      widget.itemId, location: cfi, progress: progress);
-    // Read along turns the pages itself, several times a minute and in
-    // bursts while a page settles. One server write every 15s is plenty for
-    // that; the latest position wins and whatever is pending goes out when
-    // read along stops.
-    if (_readAlongOn) {
-      _ebookPushPending = (cfi, progress);
-      final since = DateTime.now().difference(_ebookPushAt);
-      if (since < const Duration(seconds: 15)) {
-        _ebookPushTimer ??=
-            Timer(const Duration(seconds: 15) - since, _flushEbookPush);
-        return;
-      }
-      _ebookPushPending = null;
+    // A page turn used to fire a LibraryProvider notifyListeners (rebuilding
+    // everything listening to it under the reader) and a server PATCH on
+    // every single relocate. Neither needs to happen that often: coalesce to
+    // one push every few seconds, keep the latest position, and flush it on
+    // the timer, on backgrounding and on close.
+    _ebookPushPending = (cfi, progress);
+    final every = _readAlongOn
+        ? const Duration(seconds: 15)
+        : const Duration(seconds: 6);
+    final since = DateTime.now().difference(_ebookPushAt);
+    if (since < every) {
+      _ebookPushTimer ??= Timer(every - since, _flushEbookPush);
+      return;
     }
-    _ebookPushAt = DateTime.now();
-    ProgressSyncService().pushEbookProgress(
-      api,
-      widget.itemId,
-      location: cfi,
-      progress: progress,
-    );
+    _flushEbookPush();
   }
 
   void _flushEbookPush() {
@@ -2326,6 +2524,8 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
     if (pending == null || api == null) return;
     _ebookPushPending = null;
     _ebookPushAt = DateTime.now();
+    _readerLib?.applyLocalEbookProgress(
+      widget.itemId, location: pending.$1, progress: pending.$2);
     ProgressSyncService().pushEbookProgress(
       api,
       widget.itemId,
@@ -2446,20 +2646,30 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
   /// that (font swap, re-display) moves the text out from under them, which
   /// painted synced highlights a few lines away from their own text. The marks
   /// keep live DOM ranges, so re-rendering the panes puts every box back.
+  ///
+  /// Relocations fire on every page turn, but a plain turn is not a reflow;
+  /// running the pane render (a WebView JS round trip plus a redraw of every
+  /// highlight box) mid-slide is what made turns feel heavy. Coalesce to one
+  /// pass once the page has settled.
+  Timer? _markRepaintTimer;
   void _repaintHighlightMarks() {
     _refreshCurlShot();
     if (!_annotations.any((a) => a.type == AnnotationType.highlight)) return;
-    _epubController?.webViewController?.evaluateJavascript(source: '''
-      try {
-        requestAnimationFrame(function(){
-          try {
-            rendition.manager.views.forEach(function(v){
-              try { if (v && v.pane) v.pane.render(); } catch(e){}
-            });
-          } catch(e){}
-        });
-      } catch(e){}
-    ''');
+    _markRepaintTimer?.cancel();
+    _markRepaintTimer = Timer(const Duration(milliseconds: 350), () {
+      if (!mounted) return;
+      _epubController?.webViewController?.evaluateJavascript(source: '''
+        try {
+          requestAnimationFrame(function(){
+            try {
+              rendition.manager.views.forEach(function(v){
+                try { if (v && v.pane) v.pane.render(); } catch(e){}
+              });
+            } catch(e){}
+          });
+        } catch(e){}
+      ''');
+    });
   }
 
   /// Debug probe: resolve a stored highlight cfi against this device's copy of
@@ -2501,11 +2711,12 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
         if (page != _chapterPage ||
             total != _chapterPageTotal ||
             chapter != _currentChapterTitle) {
-          setState(() {
-            _chapterPage = page;
-            _chapterPageTotal = total;
-            _currentChapterTitle = chapter;
-          });
+          // No setState: the HUD bar listens to [_hud], so the chapter/page
+          // readout updates without rebuilding the whole viewer.
+          _chapterPage = page;
+          _chapterPageTotal = total;
+          _currentChapterTitle = chapter;
+          _updateHud();
         }
       },
     );
@@ -2635,11 +2846,19 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(24, 0, 24, 14),
-              child: Text('"${annotation.selectedText ?? ''}"',
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: tt.bodyMedium?.copyWith(
-                      color: cs.onSurfaceVariant, fontStyle: FontStyle.italic)),
+              // No FontStyle.italic here: Noto Devanagari has no italic face,
+              // so Flutter synthesizes a skewed oblique that breaks the
+              // matra shaping of Hindi highlight text. The muted color alone
+              // is enough to set the quote apart.
+              child: Builder(builder: (context) {
+                final quote = normalizeHighlightText(annotation.selectedText ?? '');
+                return Text('"$quote"',
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: devanagariTextStyle(
+                        tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+                        quote));
+              }),
             ),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 24),
@@ -2751,6 +2970,7 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
     final cfi = _currentCfi;
     _hasBookmarkAtCurrent = cfi != null &&
         _annotations.any((a) => a.type == AnnotationType.bookmark && a.cfi == cfi);
+    _bookmarkHere.value = _hasBookmarkAtCurrent;
   }
 
   void _clearSelection() {
@@ -2808,6 +3028,7 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
 
   void _onSelection(String text, String cfi, Rect selRect, Rect vRect) {
     if (text.trim().isEmpty) return;
+    _lastSelectionAt = DateTime.now();
     setState(() {
       _selectionText = text;
       _selectionCfi = cfi;
@@ -2959,24 +3180,47 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
 
   void _showChapterList() {
     final cs = Theme.of(context).colorScheme;
-    showAdaptiveActionMenu(
+    // A DraggableScrollableSheet, like the settings sheet: the list opens at
+    // 70% of the screen, can be dragged up to nearly full, and its own scroll
+    // is wired to the sheet so a downward fling dismisses it. The old plain
+    // bottom sheet (not scroll controlled, list shrink-wrapped inside a
+    // min-height column) stayed stuck at the bottom of the screen and could
+    // not be brought up, so long TOCs were unusable.
+    showAdaptiveSheetDialog<void>(
       context: context,
       backgroundColor: cs.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      desktopScrollWrap: false,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+      widthClass: DialogWidthClass.action,
+      initialChildSize: 0.7,
+      minChildSize: 0.4,
+      maxChildSize: 0.95,
+      expand: false,
+      desktopMaxHeightFraction: 0.8,
+      desktopCloseButton: false,
+      builder: (ctx, scrollController) {
+        final l = AppLocalizations.of(ctx)!;
+        final desktop = ModalSurface.isDesktopOf(ctx);
+        return Column(
+          mainAxisSize: MainAxisSize.max,
           children: [
             Padding(
-              padding: const EdgeInsets.all(16),
-              child: Text(AppLocalizations.of(ctx)!.readerChapters, style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600, color: cs.onSurface)),
+              padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
+              child: Row(children: [
+                Expanded(
+                  child: Text(l.readerChapters,
+                      style: Theme.of(ctx).textTheme.titleMedium
+                          ?.copyWith(fontWeight: FontWeight.w600, color: cs.onSurface)),
+                ),
+                if (desktop)
+                  IconButton(
+                    tooltip: MaterialLocalizations.of(ctx).closeButtonTooltip,
+                    icon: Icon(Icons.close_rounded, color: cs.onSurfaceVariant),
+                    onPressed: () => Navigator.pop(ctx),
+                  ),
+              ]),
             ),
-            Flexible(
+            Expanded(
               child: ListView.builder(
-                shrinkWrap: true,
+                controller: scrollController,
                 itemCount: _chapters.length,
                 itemBuilder: (ctx, i) {
                   final ch = _chapters[i];
@@ -2993,8 +3237,8 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
               ),
             ),
           ],
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -6882,18 +7126,19 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
     final page = (d['page'] as num?)?.toInt();
     final total = (d['total'] as num?)?.toInt();
     final pct = (d['percentage'] as num?)?.toDouble();
-    setState(() {
-      if (page != null && total != null && total > 0) {
-        _chapterPage = page;
-        _chapterPageTotal = total;
-      }
-      if (href.isNotEmpty) {
-        _currentChapterTitle = _chapterForHref(href) ?? _currentChapterTitle;
-      }
-      if (pct != null && pct > 0 && _locationsReady) {
-        _progress = pct.clamp(0.0, 1.0);
-      }
-    });
+    // No setState: the HUD listens to [_hud]; the viewer itself shows
+    // nothing from these fields.
+    if (page != null && total != null && total > 0) {
+      _chapterPage = page;
+      _chapterPageTotal = total;
+    }
+    if (href.isNotEmpty) {
+      _currentChapterTitle = _chapterForHref(href) ?? _currentChapterTitle;
+    }
+    if (pct != null && pct > 0 && _locationsReady) {
+      _progress = pct.clamp(0.0, 1.0);
+    }
+    _updateHud();
     if (cfi != null && cfi.isNotEmpty) {
       _currentCfi = cfi;
       _updateBookmarkState();
@@ -7165,12 +7410,17 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
                                       borderRadius: BorderRadius.circular(2),
                                     ),
                                   ),
-                                  title: Text(
-                                    h.selectedText ?? '',
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: tt.bodyMedium,
-                                  ),
+                                  title: Builder(builder: (context) {
+                                    final hlText = normalizeHighlightText(
+                                        h.selectedText ?? '');
+                                    return Text(
+                                      hlText,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: devanagariTextStyle(
+                                          tt.bodyMedium, hlText),
+                                    );
+                                  }),
                                   subtitle: h.note != null && h.note!.isNotEmpty
                                       ? Text(h.note!, maxLines: 1, overflow: TextOverflow.ellipsis,
                                           style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant))
@@ -7277,10 +7527,20 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
   EdgeInsets? _viewerPadding;
   Size? _viewerPaddingSize;
 
+  /// The top bar, rebuilt alone when the reading position moves.
+  Widget _hudBar(Color fg, Color fgDim, Color accent) =>
+      ValueListenableBuilder<({double progress, int page, int total, String? chapter})>(
+        valueListenable: _hud,
+        builder: (context, hud, child) => _buildTopBarContent(fg, fgDim, accent),
+      );
+
   Widget _buildTopBarContent(Color fg, Color fgDim, Color accent) {
-    final bookProgress = _progress.clamp(0.0, 1.0);
-    final chapterProgress = _chapterPageTotal > 0
-        ? (_chapterPage / _chapterPageTotal).clamp(0.0, 1.0)
+    // The chapter/page readout comes from [_hud], not from widget fields, so
+    // turning a page never rebuilds the whole viewer - only this small bar.
+    final hud = _hud.value;
+    final bookProgress = hud.progress.clamp(0.0, 1.0);
+    final chapterProgress = hud.total > 0
+        ? (hud.page / hud.total).clamp(0.0, 1.0)
         : 0.0;
     final both = _topBarProgress == 'both';
     final chapterOnly = _topBarProgress == 'chapter';
@@ -7294,7 +7554,7 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
           ),
         );
     final percent = chapterOnly
-        ? (_chapterPageTotal > 0 ? '${(chapterProgress * 100).round()}%' : '')
+        ? (hud.total > 0 ? '${(chapterProgress * 100).round()}%' : '')
         : '${(bookProgress * 100).toStringAsFixed(1)}%';
     final content = Padding(
       padding: const EdgeInsets.fromLTRB(8, 4, 8, 12),
@@ -7366,18 +7626,19 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
   }
 
   Widget _topBarDetails(Color fgDim, String percent) {
+    final hud = _hud.value;
     return Row(
             children: [
-              if (_chapterPageTotal > 0)
+              if (hud.total > 0)
                 Text(
-                  '$_chapterPage / $_chapterPageTotal',
+                  '${hud.page} / ${hud.total}',
                   style: TextStyle(color: fgDim, fontSize: 11),
                 ),
               Expanded(
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                   child: Text(
-                    _currentChapterTitle ?? '',
+                    hud.chapter ?? '',
                     textAlign: TextAlign.center,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -7409,7 +7670,7 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
             color: bg,
             padding: EdgeInsets.only(
                 top: frozen.top, left: frozen.left, right: frozen.right),
-            child: _buildTopBarContent(fg, fgDim, accent),
+            child: _hudBar(fg, fgDim, accent),
           )
         else
           const SizedBox.shrink(),
@@ -7462,6 +7723,7 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
                 onPointerDown: (e) {
                   _ptrDownX = e.localPosition.dx;
                   _ptrDownY = e.localPosition.dy;
+                  _ptrDownTime = DateTime.now();
                   _curlDragDown(e);
                 },
                 onPointerMove: _curlDragMove,
@@ -7470,11 +7732,36 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
                   final w = cons.maxWidth;
                   final dx = _ptrDownX != null ? (e.localPosition.dx - _ptrDownX!).abs() : 0.0;
                   final dy = _ptrDownY != null ? (e.localPosition.dy - _ptrDownY!).abs() : 0.0;
+                  final downAt = _ptrDownTime;
+                  final pressMs = downAt != null
+                      ? DateTime.now().difference(downAt).inMilliseconds
+                      : 0;
                   _ptrDownX = null;
                   _ptrDownY = null;
+                  _ptrDownTime = null;
                   if (_curlDragUp(e)) return;
                   if (!_scroll && dx > 16 && dx > dy) _userMoved('swipe');
                   if (dx > 16 || dy > 16 || w <= 0) return;
+                  // A long press that selected a word must not turn the page
+                  // when the finger lifts, nor may a tap while a selection is
+                  // active or one just started (the selectionchange event lands
+                  // a beat after pointer-up, so the recent-selection window
+                  // covers the gap).
+                  if (pressMs >= 260) {
+                    debugPrint('[ReaderTap] long press ${pressMs}ms, not a tap');
+                    return;
+                  }
+                  if (_hasSelection) {
+                    debugPrint('[ReaderTap] tap while selection active, clearing it');
+                    _dismissSelection();
+                    return;
+                  }
+                  final lastSel = _lastSelectionAt;
+                  if (lastSel != null &&
+                      DateTime.now().difference(lastSel).inMilliseconds < 800) {
+                    debugPrint('[ReaderTap] tap right after selection started, not a tap');
+                    return;
+                  }
                   final h = cons.maxHeight;
                   _readerTapAt(e.localPosition.dx / w, h > 0 ? e.localPosition.dy / h : 0.5, 'flutterPtr');
                 },
@@ -8432,13 +8719,12 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
                   // estimate that jumps around (e.g. 75% then 25%) — pushing
                   // it would corrupt the server's percent and could even mark
                   // the book finished (isFinished = progress >= 1.0).
-                  setState(() => _progress = value.progress);
-                  _syncProgress(value.startCfi, value.progress);
-                } else {
-                  // Still save the fresh position, but keep the last-known-good
-                  // percentage so the stored progress never regresses.
-                  _syncProgress(value.startCfi, _progress);
+                  _progress = value.progress;
                 }
+                // No setState here: the HUD listens to [_hud] instead, so a
+                // page turn doesn't rebuild this whole viewer widget.
+                _updateHud();
+                _syncProgress(value.startCfi, _progress);
               },
               onTouchDown: (x, y) {
                 _touchDownX = x;
@@ -8451,9 +8737,16 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
                 // rejecting it, otherwise no taps register at all.
                 final dx = _touchDownX != null ? (x - _touchDownX!).abs() : 0.0;
                 final dy = _touchDownY != null ? (y - _touchDownY!).abs() : 0.0;
+                final downAt = _touchDownAt;
+                final pressMs = downAt != null
+                    ? DateTime.now().difference(downAt).inMilliseconds
+                    : 0;
                 _touchDownX = null;
                 _touchDownY = null;
                 _touchDownAt = null;
+                // A long press that selected a word is not a tap; nor is a
+                // lift while (or right after) a selection is active.
+                if (pressMs >= 260) return;
                 if (dx > 0.05 || dy > 0.05) {
                   // A swipe turns the page on Android, and a drag scrolls it
                   // in scroll mode.
@@ -8501,7 +8794,7 @@ class EbookReaderViewState extends State<EbookReaderView> with WidgetsBindingObs
                   ),
                   child: SafeArea(
                     bottom: false,
-                    child: _buildTopBarContent(fg, fgDim, accent),
+                    child: _hudBar(fg, fgDim, accent),
                   ),
                 ))),
               ),

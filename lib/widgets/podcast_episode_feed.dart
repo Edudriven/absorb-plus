@@ -62,6 +62,7 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
   final _episodes = <Map<String, dynamic>>[];
   bool _loading = true;
   bool _loadingMore = false;
+  bool _fillingFilter = false;
   bool _hasMore = true;
   int _page = 0;
   String? _error;
@@ -88,7 +89,13 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
     super.initState();
     ScopedPrefs.getString('episode_feed_filter_${widget.libraryId}').then((v) {
       if (mounted && v != null && v.isNotEmpty) {
-        setState(() => _filter = v);
+        final isShelf = v == 'upnext' || v == 'new' || v == 'finished';
+        setState(() {
+          _filter = v;
+          // If the restored filter needs paged data we might not have yet,
+          // keep the spinner up until _fillFilteredResults clears this.
+          if (!isShelf && v != 'all' && _hasMore) _fillingFilter = true;
+        });
         if (_isShelfFilter) {
           _loadShelf();
         } else {
@@ -135,6 +142,11 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
       _page++;
       _loading = false;
       _loadingMore = false;
+      // When a specific filter is active there may still be no matches in
+      // this batch even though more pages exist. Keep the spinner up so the
+      // frame that clears _loading never flashes episodeFeedEmpty before
+      // _fillFilteredResults has a chance to load the next page.
+      if (!_isShelfFilter && _filter != 'all' && _hasMore) _fillingFilter = true;
     });
     _fillFilteredResults();
   }
@@ -152,7 +164,11 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
 
   void _setFilter(String f) {
     if (f == _filter) return;
-    setState(() => _filter = f);
+    final isShelf = f == 'upnext' || f == 'new' || f == 'finished';
+    setState(() {
+      _filter = f;
+      _fillingFilter = !isShelf && f != 'all' && _hasMore;
+    });
     ScopedPrefs.setString('episode_feed_filter_${widget.libraryId}', f);
     if (_isShelfFilter) {
       _loadShelf();
@@ -350,17 +366,19 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
 
   void _fillFilteredResults() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted ||
-          _filter == 'all' ||
-          _isShelfFilter ||
-          !_hasMore ||
-          _loading ||
-          _loadingMore) {
+      if (!mounted) return;
+      if (_filter == 'all' || _isShelfFilter || !_hasMore) {
+        if (_fillingFilter) setState(() => _fillingFilter = false);
         return;
       }
+      if (_loading || _loadingMore) return;
       final lib = context.read<LibraryProvider>();
       final matchCount = _episodes.where((ep) => _matchesFilter(lib, ep)).length;
-      if (matchCount < 20) _loadPage();
+      if (matchCount < 20) {
+        _loadPage();
+      } else if (_fillingFilter) {
+        setState(() => _fillingFilter = false);
+      }
     });
   }
 
@@ -635,7 +653,10 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
               ),
             ),
           ),
-          if (_isShelfFilter && _shelfLoading && _shelfEpisodes.isEmpty)
+          if ((_isShelfFilter && _shelfLoading && _shelfEpisodes.isEmpty) ||
+              (!_isShelfFilter &&
+                  filtered.isEmpty &&
+                  (_loading || _loadingMore || _fillingFilter)))
             const SliverFillRemaining(
               hasScrollBody: false,
               child: Center(child: AdaptiveSpinner()),

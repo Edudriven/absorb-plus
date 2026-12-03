@@ -1991,13 +1991,15 @@ class AudioPlayerService extends ChangeNotifier {
       _currentItemId != null &&
       (_player?.processingState ?? ProcessingState.idle) !=
           ProcessingState.idle;
-  bool get isPlaying => _player?.playing ?? false;
+  bool get isPlaying => !_optimisticPaused && (_player?.playing ?? false);
 
   /// True while [playItem] is setting up a new audio source.
   bool _isLoadingNewItem = false;
   bool get isLoadingNewItem => _isLoadingNewItem;
+  bool _isStopping = false;
   bool get isLoadingOrBuffering {
     if (_isLoadingNewItem) return true;
+    if (_pauseRequested || _optimisticPaused || _isStopping) return false;
     final s = _player?.processingState;
     return s == ProcessingState.loading || s == ProcessingState.buffering;
   }
@@ -3879,6 +3881,8 @@ class AudioPlayerService extends ChangeNotifier {
     bool loadOnly = false,
   }) async {
     _pauseRequested = false;
+    _optimisticPaused = false;
+    _isStopping = false;
     _playFromUi = fromUi;
     _playerBroken = false;
     _isLoadingNewItem = false;
@@ -7821,6 +7825,12 @@ class AudioPlayerService extends ChangeNotifier {
     _pauseRequested = true;
   }
 
+  /// Optimistic pause flag: set synchronously on the first line of pause() so
+  /// the UI can flip the Play/Pause icon instantly without waiting for the
+  /// native engine round-trip. Cleared as soon as the engine confirms the
+  /// pause (or when play() resumes).
+  bool _optimisticPaused = false;
+
   // Storm guard for the idle-on-resume re-init path. A book the player can't
   // start (e.g. a thousands-of-files book the engine never leaves `idle` on)
   // would otherwise re-init in a tight loop, opening a new server play session
@@ -7864,6 +7874,8 @@ class AudioPlayerService extends ChangeNotifier {
   /// progress (GH #430).
   Future<void> play({String? logDetail, bool fromUi = false}) async {
     _pauseRequested = false;
+    _optimisticPaused = false;
+    _isStopping = false;
     // A second Play while the first is still moving the source onto a live
     // session raced it: it pressed play on a half-loaded player and ExoPlayer
     // failed with "Unexpected runtime error" (GH #344). The first one plays
@@ -8467,6 +8479,10 @@ class AudioPlayerService extends ChangeNotifier {
 
   Future<void> pause() async {
     _markPauseRequested();
+    // Optimistically mark as paused and notify immediately so the
+    // Play/Pause button switches without waiting for the native engine.
+    _optimisticPaused = true;
+    notifyListeners();
     debugPrint('[Service] pause() called');
     _playVerifyTimer?.cancel();
     _wasPlayingBeforeInterrupt = false;
@@ -8488,6 +8504,9 @@ class AudioPlayerService extends ChangeNotifier {
       _stuckCheckTimer = null;
     }
     await _player?.pause();
+    // Engine has confirmed the pause; clear the optimistic flag and let
+    // isPlaying read the real engine state going forward.
+    _optimisticPaused = false;
     _logEvent(PlaybackEventType.pause);
     _onPlaybackStateChangedCallback?.call(false);
 
@@ -8898,6 +8917,8 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   Future<void> stop({bool keepSleepTimer = false}) async {
+    _isStopping = true;
+    notifyListeners();
     _pauseStopTimer?.cancel();
     _pauseStopTimer = null;
     _endAdvanceBuffering();

@@ -1265,6 +1265,10 @@ class PlayerSettings {
   static Future<void> setCollapseSeries(bool value) =>
       _set('collapseSeries', value, notify: true);
 
+  static Future<bool> getHideSingleSeries() => _get('hideSingleSeries', false);
+  static Future<void> setHideSingleSeries(bool value) =>
+      _set('hideSingleSeries', value, notify: true);
+
   // ── Streaming cache ──
 
   /// 0 = disabled, > 0 = cache size in MB (LRU eviction)

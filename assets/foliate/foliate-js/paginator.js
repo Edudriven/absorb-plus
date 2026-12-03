@@ -1066,7 +1066,10 @@ export class Paginator extends HTMLElement {
             index: this.#adjacentIndex(dir),
             anchor: prev ? () => 1 : () => 0,
         })
-        if (shouldGo || !this.hasAttribute('animated')) await wait(100)
+        // A section change just laid a new document out; give it a beat
+        // before the next turn. A turn within the section needs no wait - it
+        // held every page turn 100ms and made rapid taps feel dead.
+        if (shouldGo) await wait(100)
         this.#locked = false
     }
     prev(distance) {

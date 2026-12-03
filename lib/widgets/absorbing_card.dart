@@ -16,6 +16,7 @@ import '../screens/app_shell.dart';
 import '../services/audio_player_service.dart';
 import '../services/download_service.dart';
 import 'absorbing_shared.dart';
+import '../services/scoped_prefs.dart';
 import 'ebook_router.dart';
 import 'overlay_toast.dart';
 import '../services/ebook_cache.dart';
@@ -201,6 +202,31 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
   final FocusNode _tvPlayFocus = FocusNode(debugLabel: 'card play');
   String? _lastRenderLogSig;
   int? _lastChapterDataSignature;
+  /// The reading mode this item was last opened with: plain Read (false, the
+  /// default) or Read Along (true). Persisted per item via ScopedPrefs so a
+  /// dual book's pill reopens whichever mode the user used last.
+  bool _lastModeWasReadAlong = false;
+
+  void _loadReadingMode() {
+    if (_itemId.isEmpty) return;
+    ScopedPrefs.getString('reading_mode_$_itemId').then((v) {
+      if (mounted && v == 'read_along' && !_lastModeWasReadAlong) {
+        setState(() => _lastModeWasReadAlong = true);
+      }
+    });
+  }
+
+  /// Records [readAlong] as this item's last-used reading mode, both in the
+  /// prefs (for the next launch) and in the card's state (so the pill
+  /// relabels right away).
+  void _setReadingMode({required bool readAlong}) {
+    if (_lastModeWasReadAlong != readAlong) {
+      setState(() => _lastModeWasReadAlong = readAlong);
+    }
+    if (_itemId.isNotEmpty) {
+      ScopedPrefs.setString('reading_mode_$_itemId', readAlong ? 'read_along' : 'read');
+    }
+  }
 
   @override
   bool get wantKeepAlive => true;
@@ -278,8 +304,10 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
     final double currentPosition;
     if (_isCastingThis) {
       currentPosition = cast.castPosition.inMilliseconds / 1000.0;
-    } else if (_isActive) {
+    } else if (_isActive && !widget.player.isLoadingNewItem) {
       currentPosition = widget.player.position.inMilliseconds / 1000.0;
+    } else if (_isActive && widget.player.activeSeekTarget != null) {
+      currentPosition = widget.player.activeSeekTarget!;
     } else {
       final lib = context.read<LibraryProvider>();
       final progress = _episodeId == null
@@ -408,6 +436,7 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
     PlayerSettings.settingsChanged.addListener(_reloadButtonOrder);
     _colorSettings.addListener(_onColorSettings);
     _reloadButtonOrder();
+    _loadReadingMode();
     if (AppPlatform.isTv && _fullScreen) {
       // Opened as the player on its own: the remote starts on play.
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -947,13 +976,18 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
     if (_isCastingThis && cast.castingDuration > 0) {
       final castPos = cast.castPosition.inMilliseconds / 1000.0;
       bookProgress = (castPos / cast.castingDuration).clamp(0.0, 1.0);
-    } else if (_isActive && widget.player.totalDuration > 0) {
+    } else if (_isActive && !widget.player.isLoadingNewItem && widget.player.totalDuration > 0) {
       final playerPos = widget.player.position.inMilliseconds / 1000.0;
       if (playerPos < 1.0 && progress > 0.01) {
         bookProgress = progress;
       } else {
         bookProgress = (playerPos / widget.player.totalDuration).clamp(0.0, 1.0);
       }
+    } else if (_isActive &&
+        widget.player.isLoadingNewItem &&
+        widget.player.activeSeekTarget != null &&
+        widget.player.totalDuration > 0) {
+      bookProgress = (widget.player.activeSeekTarget! / widget.player.totalDuration).clamp(0.0, 1.0);
     } else {
       bookProgress = progress;
     }
@@ -984,12 +1018,33 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
     final isEbookOnly = !_isPodcast && PlayerSettings.isEbookOnly(widget.item);
     final ebookProg = _isPodcast ? 0.0 : lib.getEbookProgress(_itemId);
     final hasEbook = !_isPodcast && _ebookFile != null;
+    // Check for any stored audio progress — even a tiny progress ratio OR a
+    // non-zero currentTime (which is small for a long audiobook, e.g. 20s /
+    // 36000s = 0.00055 ≤ 0.001) means the user has listened to this item.
+    final progressData = _isPodcast ? null : lib.getProgressData(_itemId);
+    final storedCurrentTime = (progressData?['currentTime'] as num?)?.toDouble() ?? 0.0;
+    final hasStoredAudioProgress = progress > 0.001 || storedCurrentTime > 0;
+    // Only treat the card as ebook-only when there is genuinely no audio
+    // progress AND the player isn't active. Items that have any stored audio
+    // progress (progress > 0.001 OR currentTime > 0) retain the full
+    // audiobook controls even when audio is stopped, so a combined ebook +
+    // audiobook item doesn't silently flip to the ebook-only appearance just
+    // because the player is idle or the audiobook is very long.
     final isReadingOnlyCard =
-        isEbookOnly || (hasEbook && ebookProg > 0 && bookProgress <= 0.001 && !_isPlaybackActive);
+        isEbookOnly ||
+        (hasEbook &&
+            ebookProg > 0 &&
+            !hasStoredAudioProgress &&
+            bookProgress <= 0.001 &&
+            !_isPlaybackActive);
     final isReadAlongHybrid =
-        hasEbook && !isEbookOnly && (bookProgress > 0.001 || _isPlaybackActive) && ebookProg > 0.001;
+        hasEbook && !isEbookOnly && (bookProgress > 0.001 || _isPlaybackActive || hasStoredAudioProgress) && ebookProg > 0.001;
+    // A dual book with an EPUB can open either mode; the pill takes whatever
+    // was used last (plain Read by default), and the More sheet carries the
+    // other one.
+    final useReadAlongPill = isReadAlongHybrid && _ebookExt == 'epub' && _lastModeWasReadAlong;
     final isAudioWithCompanionEbook =
-        hasEbook && !isEbookOnly && (bookProgress > 0.001 || _isPlaybackActive) && ebookProg <= 0.001;
+        hasEbook && !isEbookOnly && (bookProgress > 0.001 || _isPlaybackActive || hasStoredAudioProgress) && ebookProg <= 0.001;
     // 0 as the card in its slot, rising to 1 as it grows into the full player.
     final g = _growth(context);
     final liftInsets = _liftInsets(context, g);
@@ -1524,7 +1579,7 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
                                 padding: const EdgeInsets.only(bottom: 6),
                                 child: Pressable(
                                   behavior: HitTestBehavior.opaque,
-                                  onTap: isReadAlongHybrid && _ebookExt == 'epub'
+                                  onTap: useReadAlongPill
                                       ? _openReadAlong
                                       : _openEbookReader,
                                   child: Container(
@@ -1542,7 +1597,7 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
                                         Icon(
-                                          isReadAlongHybrid && _ebookExt == 'epub'
+                                          useReadAlongPill
                                               ? Icons.auto_stories_rounded
                                               : Icons.menu_book_outlined,
                                           size: 15,
@@ -1553,7 +1608,7 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
                                         const SizedBox(width: 6),
                                         Text(
                                           isReadAlongHybrid
-                                              ? '${_ebookExt == 'epub' ? 'Read Along' : 'Read'} • ${(ebookProg * 100).clamp(0, 100).toStringAsFixed(0)}%'
+                                              ? '${useReadAlongPill ? 'Read Along' : 'Read'} • ${(ebookProg * 100).clamp(0, 100).toStringAsFixed(0)}%'
                                               : 'Read',
                                           style: TextStyle(
                                             fontSize: 12,
@@ -1613,7 +1668,7 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
                                 final castActive = ChromecastService().isCasting && !_buttonOrder.take(_visibleButtonCount).contains('cast');
                                 return Pressable(
                                   behavior: HitTestBehavior.opaque,
-                                  onTap: () => _showMoreMenu(context, accent, tt, isReadingOnly: isReadingOnlyCard),
+                                  onTap: () => _showMoreMenu(context, accent, tt, isReadingOnly: isReadingOnlyCard, readAlongHybrid: isReadAlongHybrid && _ebookExt == 'epub'),
                                   child: Container(
                                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
                                     decoration: BoxDecoration(
@@ -1859,6 +1914,7 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
       return;
     }
     openEbookReader(context, itemId: _itemId, title: _title, ebookFile: ebookFile);
+    _setReadingMode(readAlong: false);
   }
 
   void _openReadAlong() async {
@@ -1875,6 +1931,7 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
     }
     openEbookReader(context, itemId: _itemId, title: _title, ebookFile: ebookFile,
         startReadAlong: true);
+    _setReadingMode(readAlong: true);
   }
 
   void _findInEbook() async {
@@ -1895,13 +1952,15 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
     double pos;
     if (_isCastingThis) {
       pos = cast.castPosition.inMilliseconds / 1000.0;
-    } else if (_isActive) {
+    } else if (_isActive && !widget.player.isLoadingNewItem) {
       final seekTarget = widget.player.activeSeekTarget;
       if (seekTarget != null) {
         pos = seekTarget;
       } else {
         pos = widget.player.position.inMilliseconds / 1000.0;
       }
+    } else if (_isActive && widget.player.activeSeekTarget != null) {
+      pos = widget.player.activeSeekTarget!;
     } else {
       // Use stored progress to calculate position when not actively playing
       final lib = context.read<LibraryProvider>();
@@ -2235,7 +2294,7 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
 
   // ── Dynamic button builders (delegated) ─────────────────────
 
-  CardActionDelegate _makeActions({bool isReadingOnly = false}) => CardActionDelegate(
+  CardActionDelegate _makeActions({bool isReadingOnly = false, bool readAlongHybrid = false}) => CardActionDelegate(
     context: context,
     player: widget.player,
     item: widget.item,
@@ -2268,6 +2327,7 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
     },
     isEbookPdf: _ebookExt == 'pdf',
     isEbookEpub: _ebookExt == 'epub',
+    readAlongHybrid: readAlongHybrid,
     hasEbook: !_isPodcast && _ebookFile != null,
     isReadingOnly: isReadingOnly,
     onEbookTap: _openEbookReader,
@@ -2284,8 +2344,10 @@ class AbsorbingCardState extends State<AbsorbingCard> with AutomaticKeepAliveCli
     bool isReadingOnly = false,
   }) => _makeActions(isReadingOnly: isReadingOnly).buildButtonGrid(accent, tt, showAll: showAll);
 
-  void _showMoreMenu(BuildContext context, Color accent, TextTheme tt, {bool isReadingOnly = false}) =>
-      _makeActions(isReadingOnly: isReadingOnly).showMoreMenu(accent, tt);
+  void _showMoreMenu(BuildContext context, Color accent, TextTheme tt,
+          {bool isReadingOnly = false, bool readAlongHybrid = false}) =>
+      _makeActions(isReadingOnly: isReadingOnly, readAlongHybrid: readAlongHybrid)
+          .showMoreMenu(accent, tt);
 
 }
 

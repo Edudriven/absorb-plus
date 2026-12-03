@@ -1,7 +1,7 @@
 name: absorb
 description: "Absorb+ — A modern audiobook, ebook, and podcast player supporting Audiobookshelf, BookOrbit, and Direct Cloud (Google Drive, MEGA, OneDrive)."
 publish_to: 'none'
-version: 2.15.1+313
+version: 2.16.0+314
 
 environment:
   sdk: '>=3.10.0 <4.0.0'
@@ -175,6 +175,8 @@ flutter:
   assets:
     - assets/icon/
     - assets/audio/
+    - assets/fonts/NotoSansDevanagari-Regular.ttf
+    - assets/fonts/NotoSerifDevanagari-Regular.ttf
     - assets/foliate/
     - assets/foliate/foliate-js/
     - assets/foliate/foliate-js/vendor/
@@ -185,6 +187,15 @@ flutter:
     - family: NotoSansJP
       fonts:
         - asset: assets/fonts/NotoSansJP-Regular.otf
+    # Bundled Devanagari faces: Android system fonts sometimes lack the
+    # conjuncts real Hindi titles need, so book metadata in Devanagari
+    # falls back to these instead of tofu.
+    - family: NotoSansDevanagari
+      fonts:
+        - asset: assets/fonts/NotoSansDevanagari-Regular.ttf
+    - family: NotoSerifDevanagari
+      fonts:
+        - asset: assets/fonts/NotoSerifDevanagari-Regular.ttf
 
 flutter_launcher_icons:
   android: true

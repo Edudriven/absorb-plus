@@ -78,7 +78,7 @@ class BookActivityCard extends StatelessWidget {
         final a = s.activity;
         final has = a != null && a.sessions > 0;
         final small = tt.labelSmall?.copyWith(
-            fontSize: 10, letterSpacing: 1, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant);
+            fontSize: 10, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant);
         String? when;
         if (a != null && !has) {
           when = l.activityNotStarted;
@@ -193,7 +193,7 @@ class BookActivityCard extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: tt.labelSmall?.copyWith(
-                  fontSize: 9, letterSpacing: 0.8, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant)),
+                  fontSize: 9, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant)),
           const SizedBox(height: 2),
           Text(value,
               maxLines: 1,

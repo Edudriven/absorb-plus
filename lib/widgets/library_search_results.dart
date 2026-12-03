@@ -221,6 +221,29 @@ class SeriesResultCard extends StatelessWidget {
     final l = AppLocalizations.of(context)!;
     final seriesName = series['name'] as String? ?? l.librarySearchResultsUnknownSeries;
 
+    // Use the first book's cover as the series thumbnail
+    final lib = context.read<LibraryProvider>();
+    final api = context.read<AuthProvider>().apiService;
+    String? coverUrl;
+    if (books.isNotEmpty) {
+      final firstBook = books.first;
+      if (firstBook is Map<String, dynamic>) {
+        final itemId = firstBook['id'] as String?;
+        if (itemId != null && itemId.isNotEmpty) {
+          if (api != null && (api.isBookOrbit || api.isDirectCloud)) {
+            coverUrl = lib.getCoverUrl(itemId, width: 200);
+          } else if (serverUrl != null && token != null) {
+            final clean = serverUrl!.endsWith('/')
+                ? serverUrl!.substring(0, serverUrl!.length - 1)
+                : serverUrl!;
+            final ts = firstBook['updatedAt'] as num?;
+            coverUrl = '$clean/api/items/$itemId/cover?width=200&token=$token'
+                '${ts != null ? '&ts=${ts.toInt()}' : ''}';
+          }
+        }
+      }
+    }
+
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: Card(
@@ -242,10 +265,21 @@ class SeriesResultCard extends StatelessWidget {
                     color: cs.secondaryContainer,
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  child: Center(
-                    child: Icon(Icons.auto_stories_rounded,
-                        size: 22, color: cs.onSecondaryContainer.withValues(alpha: 0.7)),
-                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: coverUrl != null
+                      ? CachedNetworkImage(
+                          imageUrl: coverUrl,
+                          httpHeaders: lib.mediaHeaders,
+                          fit: BoxFit.cover,
+                          errorWidget: (_, __, ___) => Center(
+                            child: Icon(Icons.auto_stories_rounded,
+                                size: 22, color: cs.onSecondaryContainer.withValues(alpha: 0.7)),
+                          ),
+                        )
+                      : Center(
+                          child: Icon(Icons.auto_stories_rounded,
+                              size: 22, color: cs.onSecondaryContainer.withValues(alpha: 0.7)),
+                        ),
                 ),
                 const SizedBox(width: 12),
                 Expanded(
@@ -433,7 +467,8 @@ class AuthorResultTile extends StatelessWidget {
     final api = context.read<AuthProvider>().apiService;
     if (api != null && api.isBookOrbit) {
       if (author['imagePath'] != null) imageUrl = api.getAuthorImageUrl(authorId);
-    } else if (authorId.isNotEmpty && serverUrl != null && token != null) {
+    } else if (authorId.isNotEmpty && serverUrl != null && token != null &&
+        author['imagePath'] != null) {
       final cleanUrl = serverUrl!.endsWith('/')
           ? serverUrl!.substring(0, serverUrl!.length - 1)
           : serverUrl!;
@@ -442,6 +477,10 @@ class AuthorResultTile extends StatelessWidget {
       final ts = author['updatedAt'] as num?;
       if (ts != null) imageUrl = '$imageUrl&ts=${ts.toInt()}';
     }
+    // For direct cloud: directImageUrl stays null; AuthorAvatarImage uses
+    // the AuthorImageService memory cache (populated when the user visits
+    // the authors tab) for an instant hit, or fires the async Wikipedia
+    // lookup on first access.
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
@@ -467,6 +506,7 @@ class AuthorResultTile extends StatelessWidget {
                   ),
                   clipBehavior: Clip.antiAlias,
                   child: AuthorAvatarImage(
+                    key: ValueKey(name),
                     authorName: name,
                     directImageUrl: imageUrl,
                     httpHeaders: context.read<LibraryProvider>().mediaHeaders,

@@ -624,6 +624,7 @@ class LibraryScreenState extends State<LibraryScreen>
   LibrarySort _seriesSort = LibrarySort.alphabetical;
   bool _seriesSortAsc = true;
   SeriesFilter _seriesFilter = SeriesFilter.none;
+  bool _hideSingleSeries = false;
   final _seriesScrollController = ScrollController();
 
   // ── Podcast-specific sort (persisted separately) ──
@@ -1091,6 +1092,7 @@ class LibraryScreenState extends State<LibraryScreen>
       PlayerSettings.getPodcastFilterValue(),
       PlayerSettings.getPodcastFilterValueLabel(),
       PlayerSettings.getPodcastView(),
+      PlayerSettings.getHideSingleSeries(),
     ]);
     if (!mounted) return;
     final sortName = results[0] as String;
@@ -1238,8 +1240,9 @@ class LibraryScreenState extends State<LibraryScreen>
       // Podcast libraries: restore the Shows/Episodes pill the same way
       // book libraries restore their tab.
       if (isPodcast) {
-        _podcastView = (results.last as int) == 1 ? 1 : 0;
+        _podcastView = (results[results.length - 2] as int) == 1 ? 1 : 0;
       }
+      _hideSingleSeries = results.last as bool;
     });
     // Lazy load data for the restored tab
     if (!isPodcast &&
@@ -1553,7 +1556,12 @@ class LibraryScreenState extends State<LibraryScreen>
     final fetchAll = _sort == LibrarySort.random || useClientFilter;
 
     if (fetchAll) {
-      // Paginate through ALL items for client-side filters / random sort
+      // Paginate through ALL items for client-side filters / random sort.
+      // Always clear _items first — whether this is a fresh load or an
+      // inPlace refresh — because fetchAll always rebuilds the full list.
+      // Without this, concurrent calls (e.g. a booksRevision bump mid-scan)
+      // each append the full result set, causing duplicates/triplicates.
+      if (mounted) setState(() => _items.clear());
       const fetchLimit = 500;
       int fetchPage = 0;
       int total = 0;
@@ -1900,6 +1908,8 @@ class LibraryScreenState extends State<LibraryScreen>
       final matching = results
           .whereType<Map<String, dynamic>>()
           .where((s) => _seriesMatchesFilter(s, _seriesFilter, lib))
+          .where((s) => !_hideSingleSeries ||
+              ((s['numBooks'] as int?) ?? (s['books'] as List?)?.length ?? 2) > 1)
           .toList();
       setState(() {
         _seriesItems.addAll(matching);
@@ -1968,6 +1978,8 @@ class LibraryScreenState extends State<LibraryScreen>
         _totalSeries = total;
         for (final r in results) {
           if (r is Map<String, dynamic>) {
+            if (_hideSingleSeries &&
+                ((r['numBooks'] as int?) ?? (r['books'] as List?)?.length ?? 2) <= 1) continue;
             _seriesItems.add(r);
           }
         }
@@ -3023,6 +3035,19 @@ class LibraryScreenState extends State<LibraryScreen>
           PlayerSettings.setCollapseSeries(value);
           if (_scrollController.hasClients) _scrollController.jumpTo(0);
           _loadPage();
+        },
+        hideSingleSeries: _hideSingleSeries,
+        onHideSingleSeriesChanged: (value) {
+          setState(() {
+            _hideSingleSeries = value;
+            _seriesItems.clear();
+            _seriesPage = 0;
+            _hasMoreSeries = true;
+            _isLoadingSeriesPage = false;
+          });
+          PlayerSettings.setHideSingleSeries(value);
+          if (_seriesScrollController.hasClients) _seriesScrollController.jumpTo(0);
+          _loadSeriesPage();
         },
         isPodcastLibrary: context.read<LibraryProvider>().isPodcastLibrary,
         canAccessExplicitContent:
@@ -4500,6 +4525,15 @@ class LibraryScreenState extends State<LibraryScreen>
     final lib = context.read<LibraryProvider>();
     await lib.refresh();
     final api = context.read<AuthProvider>().apiService;
+
+    // Bump _loadGeneration BEFORE the scan so that any _loadPage calls
+    // triggered by intermediate onLibraryBooksUpdated notifications during
+    // the scan (which fire _onLibraryProviderChanged → _loadPage) are
+    // discarded by the stale-generation guard in _loadPage. Without this,
+    // a filtered view would duplicate/triplicate items because _loadPage
+    // runs once per notification then again at the end of _refreshAll.
+    _loadGeneration++;
+
     if (api != null && lib.selectedLibraryId != null) {
       if (lib.backend.isDirectCloud) {
         await api.scanLibrary(lib.selectedLibraryId!);

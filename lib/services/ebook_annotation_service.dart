@@ -41,6 +41,10 @@ class EbookAnnotation {
   /// picture EPUB's bookmarks and any book's highlights on BookOrbit). Null
   /// when it lives only here.
   String? serverId;
+  /// Bounding rectangles for PDF highlights, in PDF page coordinates.
+  /// Each inner list is [left, top, right, bottom]. Absent for EPUB
+  /// annotations and for PDF highlights saved before this field was added.
+  final List<List<double>>? rects;
 
   EbookAnnotation({
     required this.id,
@@ -51,6 +55,7 @@ class EbookAnnotation {
     this.note,
     this.chapter,
     this.serverId,
+    this.rects,
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
@@ -63,10 +68,17 @@ class EbookAnnotation {
         if (note != null && note!.isNotEmpty) 'note': note,
         if (chapter != null && chapter!.isNotEmpty) 'ch': chapter,
         if (serverId != null) 'sid': serverId,
+        if (rects != null) 'rects': rects,
         'ts': createdAt.millisecondsSinceEpoch,
       };
 
   factory EbookAnnotation.fromJson(Map<String, dynamic> json) {
+    List<List<double>>? rects;
+    if (json['rects'] != null) {
+      rects = (json['rects'] as List<dynamic>)
+          .map((r) => (r as List<dynamic>).map((v) => (v as num).toDouble()).toList())
+          .toList();
+    }
     return EbookAnnotation(
       id: json['id'] as String,
       type: AnnotationType.values.byName(json['type'] as String),
@@ -78,6 +90,7 @@ class EbookAnnotation {
       note: json['note'] as String?,
       chapter: json['ch'] as String?,
       serverId: json['sid'] as String?,
+      rects: rects,
       createdAt: DateTime.fromMillisecondsSinceEpoch(json['ts'] as int),
     );
   }
@@ -184,6 +197,7 @@ class EbookAnnotationService {
     String? serverId,
     DateTime? createdAt,
     bool fromServer = false,
+    List<List<double>>? rects,
   }) async {
     final annotation = EbookAnnotation(
       id: _newId(),
@@ -195,6 +209,7 @@ class EbookAnnotationService {
       chapter: chapter,
       serverId: serverId,
       createdAt: createdAt,
+      rects: rects,
     );
     final annotations = await getAnnotations(itemId);
     annotations.insert(0, annotation);
