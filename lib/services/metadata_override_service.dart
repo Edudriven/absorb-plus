@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'firebase_sync_service.dart';
 import 'scoped_prefs.dart';
 import 'user_account_service.dart';
 
@@ -20,6 +22,19 @@ class MetadataOverrideService {
   /// Lets [coverUrlFor] resolve a local cover without an async prefs read,
   /// so the library grid and absorbing card can apply the override too.
   final Map<String, String> _coverCache = {};
+  final Map<String, Map<String, dynamic>> _overridesCache = {};
+
+  /// Synchronous lookup of a cached override for [itemId], or null.
+  Map<String, dynamic>? getSync(String itemId) => _overridesCache[itemId];
+
+  /// Synchronously applies any cached override to [item].
+  Map<String, dynamic> applyOverridesIfPresent(Map<String, dynamic> item) {
+    final id = item['id'] as String?;
+    if (id == null) return item;
+    final override = _overridesCache[id];
+    if (override == null || override.isEmpty) return item;
+    return applyOverrides(item, override);
+  }
 
   /// Synchronous lookup of a local cover override for an item, or null.
   /// Handles composite keys (e.g. `<itemId><episodeId>`) by also checking
@@ -42,6 +57,7 @@ class MetadataOverrideService {
     final scope = UserAccountService().activeScopeKey;
     final fullPrefix = scope.isEmpty ? _prefix : '$scope:$_prefix';
     _coverCache.clear();
+    _overridesCache.clear();
     for (final key in prefs.getKeys()) {
       if (!key.startsWith(fullPrefix)) continue;
       final itemId = key.substring(fullPrefix.length);
@@ -49,6 +65,7 @@ class MetadataOverrideService {
       if (raw == null) continue;
       try {
         final map = jsonDecode(raw) as Map<String, dynamic>;
+        _overridesCache[itemId] = map;
         final cover = map['coverUrl'];
         if (cover != null && cover.toString().isNotEmpty) {
           _coverCache[itemId] = cover.toString();
@@ -59,6 +76,34 @@ class MetadataOverrideService {
         '[MetadataOverride] Loaded ${_coverCache.length} cover override(s) for scope "$scope"');
   }
 
+  /// Merge cloud overrides into local ScopedPrefs without triggering a
+  /// cloud re-upload. Cloud fields are merged on top of any existing local
+  /// fields; a cloud record missing coverUrl simply leaves the local cover
+  /// untouched.
+  Future<void> mergeFromCloud(
+      Map<String, Map<String, dynamic>> cloudOverrides) async {
+    for (final entry in cloudOverrides.entries) {
+      final itemId = entry.key;
+      final cloudFields = entry.value;
+      if (cloudFields.isEmpty) continue;
+
+      // Merge: local fields that are absent in cloud are kept; cloud wins otherwise.
+      final existing = await get(itemId) ?? {};
+      final merged = <String, dynamic>{...existing, ...cloudFields};
+      merged.removeWhere((_, v) => v == null);
+
+      await ScopedPrefs.setString('$_prefix$itemId', jsonEncode(merged));
+      _overridesCache[itemId] = merged;
+
+      final cover = merged['coverUrl'] as String?;
+      if (cover != null && cover.isNotEmpty) {
+        _coverCache[itemId] = cover;
+      }
+    }
+    debugPrint(
+        '[MetadataOverride] Merged ${cloudOverrides.length} override(s) from Cloud (no re-upload).');
+  }
+
   /// Save a metadata override for an item. Only non-null fields are stored.
   Future<void> save(String itemId, Map<String, dynamic> override) async {
     // Merge with any existing override
@@ -67,6 +112,7 @@ class MetadataOverrideService {
     // Remove null values
     merged.removeWhere((_, v) => v == null);
     await ScopedPrefs.setString('$_prefix$itemId', jsonEncode(merged));
+    _overridesCache[itemId] = merged;
     // Keep the sync cover cache in step so grid/card covers update at once.
     final cover = merged['coverUrl'];
     if (cover != null && cover.toString().isNotEmpty) {
@@ -75,6 +121,10 @@ class MetadataOverrideService {
       _coverCache.remove(itemId);
     }
     debugPrint('[MetadataOverride] Saved override for $itemId: ${merged.keys.join(', ')}');
+    // Sync to Cloud (fire-and-forget) for cross-device availability.
+    if (!itemId.startsWith('local_') && FirebaseSyncService.instance.isReady) {
+      unawaited(FirebaseSyncService.instance.syncMetadataOverride(itemId, merged));
+    }
   }
 
   /// Get a metadata override for an item, or null if none exists.
@@ -92,6 +142,11 @@ class MetadataOverrideService {
   Future<void> delete(String itemId) async {
     await ScopedPrefs.remove('$_prefix$itemId');
     _coverCache.remove(itemId);
+    _overridesCache.remove(itemId);
+    // Remove from Cloud (fire-and-forget).
+    if (!itemId.startsWith('local_') && FirebaseSyncService.instance.isReady) {
+      unawaited(FirebaseSyncService.instance.removeMetadataOverrideFromCloud(itemId));
+    }
   }
 
   /// Check if an item has a local override.
@@ -122,6 +177,35 @@ class MetadataOverrideService {
     applyField('publishedYear', 'publishedYear');
     applyField('asin', 'asin');
     applyField('isbn', 'isbn');
+
+    // Also update authors/narrators lists so BookDetailSheet._buildAuthorLinks picks them up
+    final authorOverride = override['author'];
+    if (authorOverride != null && authorOverride.toString().isNotEmpty) {
+      final names = authorOverride
+          .toString()
+          .split(',')
+          .map((n) => n.trim())
+          .where((n) => n.isNotEmpty)
+          .toList();
+      if (names.isNotEmpty) {
+        metadata['authors'] = names.map((name) => {'name': name}).toList();
+      }
+    }
+
+    final narratorOverride = override['narrator'];
+    if (narratorOverride != null &&
+        narratorOverride.toString().isNotEmpty &&
+        metadata['narrators'] is List) {
+      final names = narratorOverride
+          .toString()
+          .split(',')
+          .map((n) => n.trim())
+          .where((n) => n.isNotEmpty)
+          .toList();
+      if (names.isNotEmpty) {
+        metadata['narrators'] = names.map((name) => {'name': name}).toList();
+      }
+    }
 
     // Genres
     final overrideGenres = override['genres'] as List<dynamic>?;

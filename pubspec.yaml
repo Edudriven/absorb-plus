@@ -1,7 +1,7 @@
 name: absorb
 description: "Absorb+ — A modern audiobook, ebook, and podcast player supporting Audiobookshelf, BookOrbit, and Direct Cloud (Google Drive, MEGA, OneDrive)."
 publish_to: 'none'
-version: 2.16.0+314
+version: 2.17.0+1315
 
 environment:
   sdk: '>=3.10.0 <4.0.0'
@@ -175,6 +175,7 @@ flutter:
   assets:
     - assets/icon/
     - assets/audio/
+    - CHANGELOG.md
     - assets/fonts/NotoSansDevanagari-Regular.ttf
     - assets/fonts/NotoSerifDevanagari-Regular.ttf
     - assets/foliate/

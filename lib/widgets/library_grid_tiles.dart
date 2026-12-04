@@ -13,6 +13,7 @@ import '../providers/auth_provider.dart';
 import '../providers/library_provider.dart';
 import '../services/audio_player_service.dart';
 import '../services/download_service.dart';
+import '../services/local_library_service.dart';
 import '../services/ebook_cache.dart';
 import 'absorbing_shared.dart';
 import 'book_detail_sheet.dart';
@@ -95,7 +96,7 @@ class _GridBookTileState extends State<GridBookTile> {
     final coverUrl = lib.getCoverUrl(itemId, width: bigCover ? 800 : 400);
     final progress = lib.getProgress(itemId);
     final isExplicit = PlayerSettings.showExplicitBadge && metadata['explicit'] == true;
-    final isDownloaded = _dl.isDownloaded(itemId);
+    final isDownloaded = !LocalLibraryService.isLocalItem(itemId) && _dl.isDownloaded(itemId);
     final hasEbook = PlayerSettings.showEbookBadge && hasEbookFile(widget.item);
     final hasAudio = ((media['audioFiles'] as List<dynamic>? ?? const []).isNotEmpty ||
         ((media['numAudioFiles'] as num?) ?? 0) > 0);

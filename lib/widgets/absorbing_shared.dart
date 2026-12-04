@@ -211,6 +211,43 @@ class BlurPaddedCover extends StatelessWidget {
   }
 }
 
+// ─── LARGE DOWNLOAD CONFIRMATION ────────────────────────────
+
+/// Shows a warning dialog when [sizeBytes] exceeds 1 GB and returns `true`
+/// only if the user confirms (or the size is under the threshold).
+/// Returns `true` immediately without a dialog for small files.
+Future<bool> confirmLargeDownloadIfNeeded(
+  BuildContext context, {
+  required int sizeBytes,
+  required String title,
+}) async {
+  const int oneGb = 1024 * 1024 * 1024;
+  if (sizeBytes <= oneGb) return true;
+  final gb = (sizeBytes / oneGb).toStringAsFixed(2);
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Large download'),
+      content: Text(
+        '"$title" is $gb GB. '
+        'Downloading it may take a significant amount of time, '
+        'storage space, and mobile data.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('Cancel'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('Download'),
+        ),
+      ],
+    ),
+  );
+  return confirmed == true;
+}
+
 // ─── DOWNLOAD BUTTON WITH FILL BAR (wide card style) ────────
 
 class DownloadWideButton extends StatefulWidget {
@@ -219,7 +256,8 @@ class DownloadWideButton extends StatefulWidget {
   final String title;
   final String? author;
   final Color accent;
-  const DownloadWideButton({super.key, required this.itemId, this.coverUrl, required this.title, this.author, required this.accent});
+  final int? sizeBytes;
+  const DownloadWideButton({super.key, required this.itemId, this.coverUrl, required this.title, this.author, required this.accent, this.sizeBytes});
   @override State<DownloadWideButton> createState() => _DownloadWideButtonState();
 }
 
@@ -332,6 +370,10 @@ class _DownloadWideButtonState extends State<DownloadWideButton> {
     } else if (dl.isDownloading(widget.itemId)) {
       dl.cancelDownload(widget.itemId);
     } else {
+      if (widget.sizeBytes != null && widget.sizeBytes! > 0) {
+        final ok = await confirmLargeDownloadIfNeeded(context, sizeBytes: widget.sizeBytes!, title: widget.title);
+        if (!ok || !context.mounted) return;
+      }
       final error = await dl.downloadItem(api: api, itemId: widget.itemId, title: widget.title, author: widget.author, coverUrl: widget.coverUrl, libraryId: context.read<LibraryProvider>().selectedLibraryId);
       if (error != null && context.mounted) {
         showOverlayToast(context, error, icon: Icons.error_outline_rounded);

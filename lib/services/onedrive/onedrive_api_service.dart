@@ -11,6 +11,7 @@ import '../direct_cloud_item_query.dart';
 import '../firebase_sync_service.dart';
 import '../gdrive_api_service.dart';
 import '../local_library_service.dart';
+import '../metadata_override_service.dart';
 import '../../models/podcast_models.dart';
 import '../podcast_feed_service.dart';
 import '../server_backend.dart';
@@ -40,6 +41,7 @@ class OneDriveApiService extends ApiService with DirectCloudApiMixin {
   bool isLibraryScanning(String libraryId) => _scanningLibraries.contains(libraryId);
   static VoidCallback? onLibraryBooksUpdated;
   static void Function(Map<String, dynamic>)? onProgressUpdated;
+  static DateTime? _lastCloudLibsSyncAt;
 
   static Future<void> signOut() async => OneDriveClient.signOut();
 
@@ -86,6 +88,23 @@ class OneDriveApiService extends ApiService with DirectCloudApiMixin {
     return matchesA.length.compareTo(matchesB.length);
   }
 
+  static List<String> _splitNames(String raw) {
+    if (raw.isEmpty) return const [];
+    return raw
+        .split(RegExp(r'\s*(?:,|&|/|\band\b)\s*', caseSensitive: false))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty && s.toLowerCase() != 'unknown author')
+        .toList();
+  }
+
+  static String _normalizeSeriesName(String s) {
+    var name = s.trim();
+    name = name.replaceAll(RegExp(r'\s*[,:]*\s*(?:book|bk|volume|vol|part|pt|#)\s*\d+.*$', caseSensitive: false), '');
+    name = name.replaceAll(RegExp(r'\s*\((?:series|audiobook|book\s*\d+)\)', caseSensitive: false), '');
+    name = name.replaceAll(RegExp(r'\s+series$', caseSensitive: false), '');
+    return name.trim();
+  }
+
   @override
   String get baseUrl => 'onedrive://${client.userEmail ?? 'cloud'}';
 
@@ -116,6 +135,15 @@ class OneDriveApiService extends ApiService with DirectCloudApiMixin {
 
   @override
   Future<List<Map<String, dynamic>>> getLibraries() async {
+    if (OneDriveClient.instance.isLoggedIn &&
+        !OneDriveSyncService.instance.isSyncing &&
+        (_lastCloudLibsSyncAt == null ||
+            DateTime.now().difference(_lastCloudLibsSyncAt!) >
+                const Duration(seconds: 30))) {
+      _lastCloudLibsSyncAt = DateTime.now();
+      await OneDriveSyncService.instance.syncFromCloud();
+    }
+
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_librariesPrefsKey);
     final list = <Map<String, dynamic>>[];
@@ -1132,6 +1160,73 @@ class OneDriveApiService extends ApiService with DirectCloudApiMixin {
   }
 
   @override
+  String getCoverUrl(
+    String itemId, {
+    int? width = 400,
+    int? updatedAt,
+    String? coverSlot,
+  }) {
+    if (itemId.startsWith('http://') || itemId.startsWith('https://')) {
+      return itemId;
+    }
+    final overrideCover = MetadataOverrideService().coverUrlFor(itemId);
+    if (overrideCover != null && overrideCover.isNotEmpty) {
+      return overrideCover;
+    }
+    if (itemId.startsWith('local_')) {
+      return LocalLibraryService.instance.getLocalCoverPath(itemId) ?? '';
+    }
+    final podShow = PodcastFeedService.instance.findShow(itemId);
+    if (podShow != null && podShow.coverUrl.isNotEmpty) {
+      return podShow.coverUrl;
+    }
+    final (epShow, ep) = PodcastFeedService.instance.findEpisode(itemId);
+    if (ep != null) {
+      if (ep.coverUrl != null && ep.coverUrl!.isNotEmpty) {
+        return ep.coverUrl!;
+      }
+      if (epShow != null && epShow.coverUrl.isNotEmpty) {
+        return epShow.coverUrl;
+      }
+    }
+    for (final books in _cachedBooksByLibrary.values) {
+      final book = books.where((b) => b.id == itemId).firstOrNull;
+      if (book != null && book.coverFileId != null && book.coverFileId!.isNotEmpty) {
+        return OneDriveStreamServer.instance.getStreamUrl(book.coverFileId!);
+      }
+    }
+    if (itemId.startsWith('/') || itemId.startsWith('file://')) {
+      return itemId;
+    }
+    return '';
+  }
+
+  @override
+  Future<bool> updateLibrary(String id, Map<String, dynamic> body) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_librariesPrefsKey);
+      if (raw == null) return false;
+      final libs = (jsonDecode(raw) as List<dynamic>)
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+      final idx = libs.indexWhere((l) => l['id'] == id);
+      if (idx == -1) return false;
+      final lib = Map<String, dynamic>.from(libs[idx]);
+      if (body.containsKey('name')) lib['name'] = body['name'];
+      if (body.containsKey('icon')) lib['icon'] = body['icon'];
+      libs[idx] = lib;
+      await prefs.setString(_librariesPrefsKey, jsonEncode(libs));
+      await OneDriveSyncService.instance.syncToCloud();
+      onLibraryBooksUpdated?.call();
+      return true;
+    } catch (e) {
+      debugPrint('[OneDriveAPI] updateLibrary error: $e');
+      return false;
+    }
+  }
+
+  @override
   Future<bool> updateItemMedia(
     String itemId,
     Map<String, dynamic> media, {
@@ -1207,5 +1302,179 @@ class OneDriveApiService extends ApiService with DirectCloudApiMixin {
       return true;
     }
     return false;
+  }
+
+  // ── Local item deletion & filter/series/author tab support ──────────────
+
+  @override
+  Future<int> deleteLibraryItem(String itemId, {bool hard = false}) async {
+    if (PodcastFeedService.instance.isSubscribed(itemId)) {
+      await PodcastFeedService.instance.unsubscribe(itemId);
+      return 200;
+    }
+    if (LocalLibraryService.isLocalItem(itemId)) {
+      final ok = await LocalLibraryService.instance.removeLocalBook(itemId);
+      return ok ? 200 : 404;
+    }
+    // Remove from OneDrive cache.
+    bool removed = false;
+    final prefs = await SharedPreferences.getInstance();
+    for (final entry in _cachedBooksByLibrary.entries) {
+      final libId = entry.key;
+      final list = entry.value;
+      final before = list.length;
+      list.removeWhere((b) => b.id == itemId);
+      if (list.length != before) {
+        removed = true;
+        await prefs.setString(
+          'onedrive_cached_books_$libId',
+          jsonEncode(list.map((b) => b.toJson()).toList()),
+        );
+      }
+    }
+    if (removed) onLibraryBooksUpdated?.call();
+    return removed ? 200 : 404;
+  }
+
+  @override
+  Future<int> deleteLibraryItems(List<String> itemIds, {bool hard = false}) async {
+    int count = 0;
+    for (final id in itemIds) {
+      final res = await deleteLibraryItem(id, hard: hard);
+      if (res == 200) count++;
+    }
+    return count > 0 ? 200 : 404;
+  }
+
+  @override
+  Future<Map<String, dynamic>?> getLibraryFilterData(String libraryId) async {
+    if (LocalLibraryService.isLocalLibrary(libraryId)) {
+      return LocalLibraryService.instance.getLocalFilterData(libraryId);
+    }
+    final books = await _getOrLoadBooks(libraryId);
+    final authors = <String>{};
+    final genres = <String>{};
+    final narrators = <String>{};
+    final series = <String>{};
+    for (final b in books) {
+      for (final a in _splitNames(b.author)) authors.add(a);
+      for (final n in _splitNames(b.narrator ?? '')) narrators.add(n);
+      if (b.series != null && b.series!.trim().isNotEmpty) series.add(b.series!.trim());
+      for (final g in b.genres) if (g.isNotEmpty) genres.add(g);
+    }
+    return {
+      'authors': authors.map((a) => {'id': a, 'name': a}).toList(),
+      'genres': genres.map((g) => {'id': g, 'name': g}).toList(),
+      'tags': const <dynamic>[],
+      'series': series.map((s) => {'id': s, 'name': s}).toList(),
+      'narrators': narrators.map((n) => {'id': n, 'name': n}).toList(),
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>?> getSeries(
+    String seriesId, {
+    String? libraryId,
+    void Function(List<dynamic> books, int total, {double? totalDuration})?
+        onPageLoaded,
+  }) async {
+    if (libraryId != null && LocalLibraryService.isLocalLibrary(libraryId)) {
+      return LocalLibraryService.instance.getLocalSeries(libraryId);
+    }
+    String targetName = seriesId;
+    if (targetName.startsWith('series_')) {
+      final raw = targetName.substring('series_'.length);
+      try {
+        var padded = raw;
+        while (padded.length % 4 != 0) padded += '=';
+        targetName = utf8.decode(base64Url.decode(padded));
+      } catch (_) {
+        targetName = raw;
+      }
+    }
+    final targetNorm = _normalizeSeriesName(targetName).toLowerCase();
+    final allBooks = <OneDriveBook>[];
+    if (libraryId != null && libraryId.isNotEmpty) {
+      allBooks.addAll(await _getOrLoadBooks(libraryId));
+    }
+    for (final entry in _cachedBooksByLibrary.entries) {
+      if (entry.key != libraryId) {
+        for (final b in entry.value) {
+          if (!allBooks.any((e) => e.id == b.id)) allBooks.add(b);
+        }
+      }
+    }
+    final matched = allBooks.where((b) {
+      if (b.series == null || b.series!.trim().isEmpty) return false;
+      final s = b.series!.trim().toLowerCase();
+      final sNorm = _normalizeSeriesName(b.series!).toLowerCase();
+      final t = targetName.trim().toLowerCase();
+      return s == t || sNorm == targetNorm || sNorm.contains(targetNorm) || targetNorm.contains(sNorm);
+    }).toList();
+    matched.sort((a, b) {
+      final seqA = double.tryParse(a.seriesPart ?? '') ?? 0.0;
+      final seqB = double.tryParse(b.seriesPart ?? '') ?? 0.0;
+      return seqA.compareTo(seqB);
+    });
+    final effLibId = libraryId ?? (matched.isNotEmpty ? matched.first.folderId : '');
+    final items = matched.map((b) => b.toAbsItem(effLibId)).toList();
+    final totalDuration = matched.fold<double>(0.0, (sum, b) => sum + b.duration);
+    onPageLoaded?.call(items, items.length, totalDuration: totalDuration);
+    return {
+      'id': seriesId,
+      'name': targetName,
+      'books': items,
+      'total': items.length,
+      'totalDuration': totalDuration,
+    };
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>> getLibraryAuthors(String libraryId) async {
+    if (LocalLibraryService.isLocalLibrary(libraryId)) {
+      final list = await LocalLibraryService.instance.getLocalAuthors(libraryId);
+      return list.cast<Map<String, dynamic>>();
+    }
+    final books = await _getOrLoadBooks(libraryId);
+    final authorMap = <String, int>{};
+    for (final b in books) {
+      for (final a in _splitNames(b.author)) {
+        authorMap[a] = (authorMap[a] ?? 0) + 1;
+      }
+    }
+    final authors = authorMap.entries.map((e) => {
+          'id': 'author_${e.key.hashCode.abs()}',
+          'name': e.key,
+          'numBooks': e.value,
+        }).toList();
+    authors.sort((a, b) => (a['name'] as String).compareTo(b['name'] as String));
+    return authors;
+  }
+
+  @override
+  Future<Map<String, dynamic>?> getAuthorById(
+    String authorId, {
+    String? libraryId,
+  }) async {
+    if ((libraryId != null && LocalLibraryService.isLocalLibrary(libraryId)) ||
+        authorId.startsWith('author_')) {
+      final local = await LocalLibraryService.instance
+          .getLocalAuthorById(authorId, libraryId: libraryId);
+      if (local != null) return local;
+    }
+    return super.getAuthorById(authorId, libraryId: libraryId);
+  }
+
+  @override
+  Future<Map<String, dynamic>?> searchLibrary(
+    String libraryId,
+    String query, {
+    int limit = 25,
+  }) async {
+    if (LocalLibraryService.isLocalLibrary(libraryId)) {
+      return LocalLibraryService.instance
+          .searchLocalLibrary(libraryId, query, limit: limit);
+    }
+    return super.searchLibrary(libraryId, query, limit: limit);
   }
 }

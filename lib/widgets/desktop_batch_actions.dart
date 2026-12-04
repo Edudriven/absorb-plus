@@ -10,6 +10,7 @@ import '../services/audio_player_service.dart';
 import '../services/bookorbit_admin.dart';
 import '../services/download_service.dart';
 import '../services/session_cache.dart';
+import '../services/local_library_service.dart';
 import 'delete_confirm_dialog.dart';
 import 'overlay_toast.dart';
 
@@ -122,7 +123,7 @@ class DesktopBatchActions {
     var queued = 0;
     for (final item in items) {
       final id = item['id'] as String?;
-      if (id == null || dl.isDownloaded(id) || dl.isDownloading(id)) continue;
+      if (id == null || dl.isDownloaded(id) || dl.isDownloading(id) || LocalLibraryService.isLocalItem(id)) continue;
       final media = item['media'] as Map<String, dynamic>? ?? const {};
       final meta = media['metadata'] as Map<String, dynamic>? ?? const {};
       await dl.downloadItem(
@@ -435,7 +436,8 @@ class DesktopBatchActionBar extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 52),
-        child: Padding(
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Row(
             mainAxisSize: MainAxisSize.min,

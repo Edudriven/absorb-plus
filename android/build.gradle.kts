@@ -20,14 +20,17 @@ subprojects {
 }
 
 // Force all plugin subprojects to compile against SDK 36.
-// This uses plugins.withId at apply-time — reliable for plugins that apply
-// com.android.library synchronously in their build scripts.
-// For plugins that have already self-evaluated (edge case with AGP 9+),
-// the per-plugin build.gradle files themselves have compileSdk removed
-// (just_audio) so they fall back to the platform default.
+// finalizeDsl runs after each plugin's android { ... } block, so plugins that
+// hardcode an older compileSdk (e.g. file_picker) are still bumped to 36.
 subprojects {
     plugins.withId("com.android.library") {
-        (extensions.getByName("android") as com.android.build.gradle.LibraryExtension).compileSdk = 36
+        extensions.configure<com.android.build.api.variant.LibraryAndroidComponentsExtension> {
+            finalizeDsl { extension ->
+                if ((extension.compileSdk ?: 0) < 36) {
+                    extension.compileSdk = 36
+                }
+            }
+        }
     }
 }
 

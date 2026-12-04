@@ -39,6 +39,7 @@ import '../services/up_next_narration.dart';
 import '../services/narrated_books.dart';
 import '../services/server_backend.dart';
 import '../services/gdrive_api_service.dart';
+import '../services/firebase_sync_service.dart';
 import '../services/podcast_feed_service.dart';
 
 part '_lp_state.dart';
@@ -128,7 +129,11 @@ class LibraryProvider extends ChangeNotifier
         onPlaybackStopped();
       }
     });
-    GDriveApiService.onLibraryBooksUpdated = bumpBooksRevision;
+    GDriveApiService.onLibraryBooksUpdated = () {
+      bumpBooksRevision();
+      if (!_isLoading) unawaited(loadLibraries());
+      loadPersonalizedView(force: true);
+    };
     GDriveApiService.onProgressUpdated = (data) {
       _onRemoteProgressUpdated(data);
       notifyListeners();
@@ -155,6 +160,9 @@ class LibraryProvider extends ChangeNotifier
       bumpBooksRevision();
       loadLibraries();
       loadPersonalizedView(force: true);
+    };
+    FirebaseSyncService.onCloudLibrariesHydrated = () {
+      if (!_isLoading) unawaited(loadLibraries());
     };
   }
 

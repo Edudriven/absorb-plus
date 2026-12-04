@@ -148,6 +148,26 @@ class MainActivity : AudioServiceActivity() {
                         }
                         result.success(content)
                     }
+                    "hasInitialMediaIntent" -> {
+                        val uri = intent?.data
+                        val scheme = uri?.scheme?.lowercase()
+                        val isView = intent?.action == Intent.ACTION_VIEW && (scheme == "content" || scheme == "file")
+                        val looksLikeBackup = (uri?.lastPathSegment ?: "").lowercase().endsWith(".absorb")
+                        result.success(isView && !looksLikeBackup)
+                    }
+                    "getInitialMediaFile" -> {
+                        val uri = intent?.data
+                        if (intent?.action == Intent.ACTION_VIEW && uri != null) {
+                            val intentCopy = Intent(intent)
+                            intent?.data = null
+                            Thread {
+                                val path = readMediaIntentPath(intentCopy)
+                                runOnUiThread { result.success(path) }
+                            }.start()
+                        } else {
+                            result.success(null)
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -666,6 +686,69 @@ class MainActivity : AudioServiceActivity() {
         if (backupContent != null) {
             intent.data = null
             backupIntentChannel?.invokeMethod("onBackupContent", backupContent)
+        } else {
+            val uri = intent.data
+            if (intent.action == Intent.ACTION_VIEW && uri != null) {
+                val intentCopy = Intent(intent)
+                intent.data = null
+                Thread {
+                    val mediaPath = readMediaIntentPath(intentCopy)
+                    if (mediaPath != null) {
+                        runOnUiThread {
+                            backupIntentChannel?.invokeMethod("onMediaFile", mediaPath)
+                        }
+                    }
+                }.start()
+            }
+        }
+    }
+
+    private fun readMediaIntentPath(intent: Intent?): String? {
+        if (intent == null || intent.action != Intent.ACTION_VIEW) return null
+        val uri = intent.data ?: return null
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "content" && scheme != "file") return null
+
+        var displayName = uri.lastPathSegment ?: ""
+        if (scheme == "content") {
+            try {
+                contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) {
+                            displayName = cursor.getString(idx) ?: displayName
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        val baseName = displayName.substringAfterLast('/').substringAfterLast(':').trim()
+        val mime = (contentResolver.getType(uri) ?: "").lowercase()
+        val ext = when {
+            baseName.lowercase().endsWith(".mp3") || mime == "audio/mpeg" -> ".mp3"
+            baseName.lowercase().endsWith(".m4a") -> ".m4a"
+            baseName.lowercase().endsWith(".m4b") || mime == "audio/x-m4b" -> ".m4b"
+            baseName.lowercase().endsWith(".epub") || mime == "application/epub+zip" -> ".epub"
+            mime == "audio/mp4" -> ".m4a"
+            else -> return null
+        }
+        val cleanName = (if (baseName.isEmpty()) "imported_${System.currentTimeMillis()}$ext" else baseName)
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val finalName = if (cleanName.lowercase().endsWith(ext)) cleanName else "$cleanName$ext"
+
+        return try {
+            val dir = java.io.File(filesDir, "local_imports")
+            if (!dir.exists()) dir.mkdirs()
+            val outFile = java.io.File(dir, finalName)
+            contentResolver.openInputStream(uri)?.use { input ->
+                outFile.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            } ?: return null
+            outFile.absolutePath
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to import opened media file: ${e.message}")
+            null
         }
     }
 
@@ -690,7 +773,7 @@ class MainActivity : AudioServiceActivity() {
         }
         val lowerName = displayName.lowercase()
         val isAbsorbName = lowerName.endsWith(".absorb") || uri.toString().lowercase().contains(".absorb")
-        if (!isAbsorbName && lowerName.endsWith(".m4b") || lowerName.endsWith(".mp3") || lowerName.endsWith(".m4a")) {
+        if (!isAbsorbName) {
             return null
         }
 

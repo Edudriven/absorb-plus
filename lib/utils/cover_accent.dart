@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:palette_generator/palette_generator.dart';
 
@@ -74,9 +76,30 @@ class CoverAccents {
   // picks are redone.
   static const _prefsKey = 'cover_accent_seeds_v3';
   static const _keep = 400;
+  static const _maxConcurrent = 2;
   static final Map<String, Color?> _known = {};
   static final Map<String, Future<Color?>> _inFlight = {};
+  static final Queue<Completer<void>> _waiters = Queue();
+  static int _active = 0;
   static Map<String, int>? _saved;
+
+  static Future<void> _acquireSlot() async {
+    if (_active < _maxConcurrent) {
+      _active++;
+      return;
+    }
+    final c = Completer<void>();
+    _waiters.add(c);
+    await c.future;
+  }
+
+  static void _releaseSlot() {
+    if (_waiters.isNotEmpty) {
+      _waiters.removeFirst().complete();
+    } else if (_active > 0) {
+      _active--;
+    }
+  }
 
   /// The accent of the cover at [url] when it is already known, else null.
   static Color? known(String url) => _known[_keyOf(url)];
@@ -130,18 +153,20 @@ class CoverAccents {
       return color;
     }
     final t0 = DateTime.now();
-    // The top of the cover only: the "Only from Audible" badge sits in the
-    // bottom corner and would otherwise be the brightest color on a dark cover.
-    // The region is in units of the cover's width, which for a square cover
-    // is its height too.
-    final palette = await PaletteGenerator.fromImageProvider(
-      ResizeImage(provider, width: 96),
-      maximumColorCount: 16,
-      size: const Size(1, 1),
-      region: const Rect.fromLTWH(0, 0, 1, 0.72),
-      filters: const [_notBlackOrWhite],
-    );
-    final color = accentFromCoverPalette(palette);
+    Color? color;
+    await _acquireSlot();
+    try {
+      final sample = await _decodeSmallRgba(ResizeImage(provider, width: 48))
+          .timeout(const Duration(seconds: 3), onTimeout: () => null);
+      if (sample != null) {
+        final picked = await compute(_pickAccentArgbFromRgba, sample);
+        if (picked != null) color = Color(picked);
+      }
+    } catch (_) {
+      color = null;
+    } finally {
+      _releaseSlot();
+    }
     debugPrint('[CoverAccent] ${color == null ? 'no accent' : 'accent found'} '
         'in ${DateTime.now().difference(t0).inMilliseconds}ms for $key');
     _known[key] = color;
@@ -156,9 +181,115 @@ class CoverAccents {
   }
 }
 
-/// The palette's own default also drops browns and tans, which left a brown
-/// cover with nothing but its shadows to pick from.
-bool _notBlackOrWhite(HSLColor color) => color.lightness > 0.05 && color.lightness < 0.95;
+Future<({Uint8List bytes, int width, int height})?> _decodeSmallRgba(
+    ImageProvider provider) {
+  final completer =
+      Completer<({Uint8List bytes, int width, int height})?>();
+  final stream = provider.resolve(ImageConfiguration.empty);
+  late final ImageStreamListener listener;
+  listener = ImageStreamListener(
+    (ImageInfo info, bool _) async {
+      stream.removeListener(listener);
+      try {
+        final data =
+            await info.image.toByteData(format: ui.ImageByteFormat.rawRgba);
+        if (!completer.isCompleted) {
+          completer.complete(data == null
+              ? null
+              : (
+                  bytes: data.buffer.asUint8List(),
+                  width: info.image.width,
+                  height: info.image.height,
+                ));
+        }
+      } catch (_) {
+        if (!completer.isCompleted) completer.complete(null);
+      } finally {
+        info.dispose();
+      }
+    },
+    onError: (_, __) {
+      stream.removeListener(listener);
+      if (!completer.isCompleted) completer.complete(null);
+    },
+  );
+  stream.addListener(listener);
+  return completer.future;
+}
+
+/// Top-level isolate entrypoint that picks a vivid cover accent ARGB32 from
+/// raw RGBA bytes (top 72% of the cover, matching the previous palette region).
+int? _pickAccentArgbFromRgba(({Uint8List bytes, int width, int height}) sample) {
+  final bytes = sample.bytes;
+  final w = sample.width;
+  final h = sample.height;
+  if (w <= 0 || h <= 0 || bytes.isEmpty) return null;
+  final rows = (h * 0.72).round().clamp(1, h);
+  final totalPixels = rows * w;
+
+  final score = List<double>.filled(12, 0);
+  final count = List<int>.filled(12, 0);
+  final bestArgb = List<int>.filled(12, 0);
+  final bestVivid = List<double>.filled(12, -1.0);
+  final fallbackBuckets = <int, int>{};
+
+  for (var y = 0; y < rows; y++) {
+    for (var x = 0; x < w; x++) {
+      final i = (y * w + x) * 4;
+      if (i + 3 >= bytes.length) break;
+      final a = bytes[i + 3];
+      if (a < 128) continue;
+      final r = bytes[i];
+      final g = bytes[i + 1];
+      final b = bytes[i + 2];
+      final argb = (0xFF << 24) | (r << 16) | (g << 8) | b;
+      final hsv = HSVColor.fromColor(Color(argb));
+      final hsl = HSLColor.fromColor(Color(argb));
+      if (hsl.lightness <= 0.05 || hsl.lightness >= 0.95) continue;
+
+      // Coarse 4-bit per channel key for dominant fallback.
+      final qKey = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+      fallbackBuckets[qKey] = (fallbackBuckets[qKey] ?? 0) + 1;
+
+      final vivid = hsv.saturation * hsv.value;
+      if (vivid < 0.12) continue;
+      final family = ((hsv.hue + 15) % 360) ~/ 30;
+      score[family] +=
+          (1.0 / totalPixels) * hsv.saturation * hsv.saturation * hsv.value;
+      count[family]++;
+      if (vivid > bestVivid[family]) {
+        bestVivid[family] = vivid;
+        bestArgb[family] = argb;
+      }
+    }
+  }
+
+  var bestFamily = -1;
+  var bestScore = -1.0;
+  for (var f = 0; f < 12; f++) {
+    if (count[f] / totalPixels < 0.03) continue;
+    if (score[f] > bestScore) {
+      bestScore = score[f];
+      bestFamily = f;
+    }
+  }
+  if (bestFamily != -1 && bestArgb[bestFamily] != 0) {
+    return bestArgb[bestFamily];
+  }
+  if (fallbackBuckets.isEmpty) return null;
+  var domKey = 0;
+  var domCount = -1;
+  fallbackBuckets.forEach((k, c) {
+    if (c > domCount) {
+      domCount = c;
+      domKey = k;
+    }
+  });
+  final dr = (((domKey >> 8) & 0xF) << 4) | 0x8;
+  final dg = (((domKey >> 4) & 0xF) << 4) | 0x8;
+  final db = ((domKey & 0xF) << 4) | 0x8;
+  return (0xFF << 24) | (dr << 16) | (dg << 8) | db;
+}
 
 /// Picks an accent color from a cover's [palette].
 ///

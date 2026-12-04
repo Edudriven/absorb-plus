@@ -45,7 +45,7 @@ class MegaApiService extends ApiService with DirectCloudApiMixin {
   bool isLibraryScanning(String libraryId) => _scanningLibraries.contains(libraryId);
   static VoidCallback? onLibraryBooksUpdated;
   static void Function(Map<String, dynamic>)? onProgressUpdated;
-
+  static DateTime? _lastCloudLibsSyncAt;
   static Future<void> signOut() async => MegaClient.signOut();
 
   final MegaClient client = MegaClient();
@@ -187,7 +187,13 @@ class MegaApiService extends ApiService with DirectCloudApiMixin {
     }
 
     final hasAudiobooks = list.any((l) => l['id'] != PodcastFeedService.podcastLibraryId);
-    if (!hasAudiobooks && MegaClient.instance.isLoggedIn && !MegaSyncService.instance.isSyncing) {
+    if (MegaClient.instance.isLoggedIn &&
+        !MegaSyncService.instance.isSyncing &&
+        (!hasAudiobooks ||
+            _lastCloudLibsSyncAt == null ||
+            DateTime.now().difference(_lastCloudLibsSyncAt!) >
+                const Duration(seconds: 30))) {
+      _lastCloudLibsSyncAt = DateTime.now();
       final restored = await MegaSyncService.instance.syncFromCloud();
       if (restored) {
         final refreshedRaw = prefs.getString(_librariesPrefsKey);
@@ -1144,6 +1150,9 @@ class MegaApiService extends ApiService with DirectCloudApiMixin {
     if (overrideCover != null && overrideCover.isNotEmpty) {
       return overrideCover;
     }
+    if (itemId.startsWith('local_')) {
+      return LocalLibraryService.instance.getLocalCoverPath(itemId) ?? '';
+    }
     final podShow = PodcastFeedService.instance.findShow(itemId);
     if (podShow != null && podShow.coverUrl.isNotEmpty) {
       return podShow.coverUrl;
@@ -1919,6 +1928,10 @@ class MegaApiService extends ApiService with DirectCloudApiMixin {
       await PodcastFeedService.instance.unsubscribe(itemId);
       return 200;
     }
+    if (LocalLibraryService.isLocalItem(itemId)) {
+      final ok = await LocalLibraryService.instance.removeLocalBook(itemId);
+      return ok ? 200 : 404;
+    }
     final ok = await removeBookLocally(itemId);
     return ok ? 200 : 404;
   }
@@ -2126,7 +2139,36 @@ class MegaApiService extends ApiService with DirectCloudApiMixin {
   }
 
   @override
+  Future<Map<String, dynamic>?> getLibraryFilterData(String libraryId) async {
+    if (LocalLibraryService.isLocalLibrary(libraryId)) {
+      return LocalLibraryService.instance.getLocalFilterData(libraryId);
+    }
+    final books = await _getOrLoadBooks(libraryId);
+    final authors = <String>{};
+    final genres = <String>{};
+    final narrators = <String>{};
+    final series = <String>{};
+    for (final b in books) {
+      for (final a in _splitNames(b.author)) authors.add(a);
+      for (final n in _splitNames(b.narrator ?? '')) narrators.add(n);
+      if (b.series != null && b.series!.trim().isNotEmpty) series.add(b.series!.trim());
+      for (final g in b.genres) if (g.isNotEmpty) genres.add(g);
+    }
+    return {
+      'authors': authors.map((a) => {'id': a, 'name': a}).toList(),
+      'genres': genres.map((g) => {'id': g, 'name': g}).toList(),
+      'tags': const <dynamic>[],
+      'series': series.map((s) => {'id': s, 'name': s}).toList(),
+      'narrators': narrators.map((n) => {'id': n, 'name': n}).toList(),
+    };
+  }
+
+  @override
   Future<List<Map<String, dynamic>>> getLibraryAuthors(String libraryId) async {
+    if (LocalLibraryService.isLocalLibrary(libraryId)) {
+      final list = await LocalLibraryService.instance.getLocalAuthors(libraryId);
+      return list.cast<Map<String, dynamic>>();
+    }
     final books = await _getOrLoadBooks(libraryId);
     final authorMap = <String, int>{};
     for (final b in books) {
@@ -2179,6 +2221,12 @@ class MegaApiService extends ApiService with DirectCloudApiMixin {
     String authorId, {
     String? libraryId,
   }) async {
+    if ((libraryId != null && LocalLibraryService.isLocalLibrary(libraryId)) ||
+        authorId.startsWith('author_')) {
+      final local = await LocalLibraryService.instance
+          .getLocalAuthorById(authorId, libraryId: libraryId);
+      if (local != null) return local;
+    }
     String targetAuthor = authorId;
     if (targetAuthor.startsWith('author_')) {
       targetAuthor = targetAuthor.substring('author_'.length);
@@ -2335,6 +2383,9 @@ class MegaApiService extends ApiService with DirectCloudApiMixin {
     void Function(List<dynamic> books, int total, {double? totalDuration})?
         onPageLoaded,
   }) async {
+    if (libraryId != null && LocalLibraryService.isLocalLibrary(libraryId)) {
+      return LocalLibraryService.instance.getLocalSeries(libraryId);
+    }
     String targetName = seriesId;
     if (targetName.startsWith('series_')) {
       final raw = targetName.substring('series_'.length);
@@ -2419,6 +2470,10 @@ class MegaApiService extends ApiService with DirectCloudApiMixin {
     String query, {
     int limit = 25,
   }) async {
+    if (LocalLibraryService.isLocalLibrary(libraryId)) {
+      return LocalLibraryService.instance
+          .searchLocalLibrary(libraryId, query, limit: limit);
+    }
     final books = await _getOrLoadBooks(libraryId);
     final q = query.toLowerCase().trim();
     if (q.isEmpty) {

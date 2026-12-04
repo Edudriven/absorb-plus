@@ -4920,6 +4920,13 @@ class SettingsScreenState extends State<SettingsScreen> {
               WhatsNewPrompt.setEnabled(v);
             },
           ),
+          SettingsTile(
+            icon: Icons.auto_stories_rounded,
+            title: "What's New & Fixes",
+            subtitle: 'View the full changelog',
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: () => WhatsNewPrompt.showChangelogSheet(context),
+          ),
         ],
       ),
       SettingsGroup(

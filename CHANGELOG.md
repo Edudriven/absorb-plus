@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.17.0 (build 1315)
+
+### What's New
+- **Open Local Books & Audiobooks Directly in the App**: You can now open `.mp3`, `.m4a`, `.m4b`, and `.epub` files (plus `.absorb` backups) from any file manager with Absorb+. Opened files are imported into a single unified **Local Books** library (with deduplication, embedded cover/metadata extraction, background enrichment, Authors/Narrators/Series browsing, in-app search, and single/batch removal), and the book details sheet opens automatically once ready.
+- **Cross-Device Library & Book Edit Sync**: Cloud libraries (Google Drive, MEGA, OneDrive) and in-app book metadata/cover edits now sync across devices on startup and refresh, with live updates across the Library grid, Absorbing card, Book Details sheet, and Quote Share cards.
+- **Smart Cold-Start Tab**: Automatically opens on the **Library** tab on startup when nothing is in the Absorbing queue.
+- **Large Download Confirmation (> 1 GB)**: Prompts with the book size in GB before downloading audiobooks larger than 1 GB.
+- **In-App What's New & Fixes Viewer**: View release notes and bug fixes directly inside the app from Settings or update prompts.
+
+### Bug Fixes
+- **Eliminated Main-Thread ANR Freezes & High-Memory Crashes**: Moved `CoverAccents` color extraction off the UI thread into a background isolate with bounded concurrency, capped `ImageCache` at 64 MB / 150 images, constrained `BookDetailSheet` cover decode sizes, and skipped redundant `getUser` HTTP calls on direct-cloud backends (`gdrive://`, `mega://`, `onedrive://`).
+- **Faster Cold-Start Responsiveness**: Deferred non-critical startup service initialization off the blocking launch path and skipped Audiobookshelf HTTP ping/authorize checks on direct-cloud session restore.
+- **Faster Large Book Detail Sheet**: Capped initial chapter rendering at 25 rows with a "Show all N chapters" toggle for books with 30+ chapters.
+- **Server Admin Library Sync, Icons & Deletion Warning**: Refreshed the library list immediately after renaming a library, displayed custom Server Admin library icons in both Server Admin and library switchers, and added backend-aware book count warnings when deleting a library in Server Admin.
+- **Author Links Reflect Local Metadata Overrides**: Updating a book's author via local metadata lookup now updates structured author/narrator links as well.
+- **Fixed Black/Garbled Quote Share Images**: Added an opaque base layer behind covers, capped blur sigma and export `pixelRatio`, and waited for frame settle before capturing.
+- **Clearer Cloud-Missing Label**: Updated the missing-cloud-book banner from `Removed from Google Drive` to `Device Only • Not on Cloud Storage`.
+
 ## v2.16.0 (build 314)
 
 ### What's New

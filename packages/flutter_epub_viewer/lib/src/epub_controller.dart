@@ -54,6 +54,17 @@ class EpubController {
     webViewController?.evaluateJavascript(source: 'previous()');
   }
 
+  /// Turns the page the reader asked for, in a single WebView round trip:
+  /// any stale text selection is dropped and the turn made together, where
+  /// a separate clearSelection() used to cost an extra round trip first.
+  turnPage({required bool forward}) {
+    checkEpubLoaded();
+    // Falls back to next()/previous() if the page's script block predates
+    // absorbTurn, so a turn never silently does nothing.
+    webViewController?.evaluateJavascript(
+        source: 'window.absorbTurn ? absorbTurn(${forward ? 'true' : 'false'}) : ${forward ? 'next' : 'previous'}()');
+  }
+
    Completer<EpubLocation> currentLocationCompleter =
       Completer<EpubLocation>();
 

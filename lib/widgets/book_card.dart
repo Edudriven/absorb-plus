@@ -12,6 +12,7 @@ import '../services/ebook_cache.dart';
 import '../providers/library_provider.dart';
 import '../services/audio_player_service.dart';
 import '../services/download_service.dart';
+import '../services/local_library_service.dart';
 import 'absorbing_shared.dart';
 import 'book_detail_sheet.dart';
 import 'episode_list_sheet.dart';
@@ -71,7 +72,7 @@ class BookCard extends StatelessWidget {
     final isFinished = lib.getProgressData(itemId)?['isFinished'] == true;
     final isSkimmed = lib.getProgressData(itemId)?['skimmed'] == true;
     final isExplicit = PlayerSettings.showExplicitBadge && metadata['explicit'] == true;
-    final isDownloaded = DownloadService().isDownloaded(itemId ?? '');
+    final isDownloaded = !LocalLibraryService.isLocalItem(itemId) && DownloadService().isDownloaded(itemId ?? '');
     final hasEbook = PlayerSettings.showEbookBadge && hasEbookFile(item);
     final hasAudio = (media['audioFiles'] as List<dynamic>? ?? const []).isNotEmpty ||
         ((media['numAudioFiles'] as num?) ?? 0) > 0;
@@ -270,9 +271,10 @@ class BookCard extends StatelessWidget {
                     Positioned(
                       top: 4,
                       right:
-                          DownloadService().isDownloaded(
+                          (!LocalLibraryService.isLocalItem(item['id'] as String?) &&
+                           DownloadService().isDownloaded(
                             item['id'] as String? ?? '',
-                          )
+                          ))
                           ? 30
                           : 4,
                       child: Container(
@@ -294,7 +296,8 @@ class BookCard extends StatelessWidget {
                         ),
                       ),
                     ),
-                  if (DownloadService().isDownloaded(
+                  if (!LocalLibraryService.isLocalItem(item['id'] as String?) &&
+                      DownloadService().isDownloaded(
                     item['id'] as String? ?? '',
                   ))
                     const Positioned(

@@ -402,6 +402,10 @@ class BookStatsService {
   Future<void> _loadServerWide(BookStats s, ApiService api) async {
     s.serverLoading = true;
     s.bump();
+    final base = api.baseUrl.toLowerCase();
+    if (!base.startsWith('http://') && !base.startsWith('https://')) {
+      return;
+    }
     try {
       final userList = await api.getUsers();
       // Anything already scanned, keyed by name so a cached total can be

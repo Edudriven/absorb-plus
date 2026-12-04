@@ -18,6 +18,8 @@ import '../services/download_service.dart';
 import '../services/audio_player_service.dart';
 import '../services/ebook_cache.dart';
 import '../services/gdrive_api_service.dart';
+import '../services/local_library_service.dart';
+import '../services/metadata_override_service.dart';
 import '../widgets/tints.dart';
 import '../widgets/absorb_page_header.dart';
 import '../widgets/library_picker_sheet.dart';
@@ -1583,8 +1585,9 @@ class LibraryScreenState extends State<LibraryScreen>
         if (result == null || !mounted || gen != _loadGeneration) break;
         final results = (result['results'] as List<dynamic>?) ?? [];
         total = (result['total'] as int?) ?? 0;
-        for (final r in results) {
-          if (r is Map<String, dynamic>) {
+        for (final rawR in results) {
+          if (rawR is Map<String, dynamic>) {
+            final r = MetadataOverrideService().applyOverridesIfPresent(rawR);
             final id = r['id'] as String?;
             final ts = r['updatedAt'] as num?;
             if (id != null && ts != null) lib.registerUpdatedAt(id, ts.toInt());
@@ -1656,8 +1659,9 @@ class LibraryScreenState extends State<LibraryScreen>
               final id = _items[i]['id'] as String?;
               if (id != null) existingIndices[id] = i;
             }
-            for (final r in results) {
-              if (r is Map<String, dynamic>) {
+            for (final rawR in results) {
+              if (rawR is Map<String, dynamic>) {
+                final r = MetadataOverrideService().applyOverridesIfPresent(rawR);
                 final id = r['id'] as String?;
                 final ts = r['updatedAt'] as num?;
                 if (id != null && ts != null) {
@@ -1685,8 +1689,9 @@ class LibraryScreenState extends State<LibraryScreen>
             _hasMore = total > _items.length;
             _isLoadingPage = false;
           } else {
-            for (final r in results) {
-              if (r is Map<String, dynamic>) {
+            for (final rawR in results) {
+              if (rawR is Map<String, dynamic>) {
+                final r = MetadataOverrideService().applyOverridesIfPresent(rawR);
                 final id = r['id'] as String?;
                 final ts = r['updatedAt'] as num?;
                 if (id != null && ts != null)
@@ -3214,7 +3219,7 @@ class LibraryScreenState extends State<LibraryScreen>
               canQuickMatch: _canQuickMatchBooks(auth, libWatch),
               canMarkProgress: !libWatch.isPodcastLibrary,
               canDelete: auth.canDelete,
-              canDownload: !AppPlatform.lacksPhonePlugins && !libWatch.isPodcastLibrary,
+              canDownload: !AppPlatform.lacksPhonePlugins && !libWatch.isPodcastLibrary && !LocalLibraryService.isLocalLibrary(libWatch.selectedLibraryId),
               onSelectAll: _toggleSelectAll,
               onClear: _clearSelection,
               onDownload: () => _runBatchAction(
@@ -3409,6 +3414,29 @@ class LibraryScreenState extends State<LibraryScreen>
     );
   }
 
+  IconData _libraryPillIcon(LibraryProvider lib) {
+    final customIcon = lib.selectedLibrary?['icon'] as String?;
+    if (!lib.isPodcastLibrary &&
+        customIcon != null &&
+        customIcon.isNotEmpty &&
+        customIcon != 'audiobookshelf' &&
+        customIcon != 'database' &&
+        customIcon != 'podcast') {
+      return libraryIconData(customIcon, isPodcast: lib.isPodcastLibrary);
+    }
+    return lib.isPodcastLibrary
+        ? Icons.podcasts_rounded
+        : LocalLibraryService.isLocalLibrary(lib.selectedLibraryId)
+            ? Icons.phone_android_rounded
+            : lib.backend.isGDrive
+                ? Icons.add_to_drive_rounded
+                : lib.backend.isMega
+                    ? Icons.cloud_outlined
+                    : lib.backend.isOneDrive
+                        ? Icons.cloud_queue_rounded
+                        : Icons.auto_stories_rounded;
+  }
+
   /// Build the floating SliverAppBar header that goes at the top of each
   /// tab's CustomScrollView. Each tab in the IndexedStack gets its own
   /// instance — when [useSharedFocus] is true, the SearchBar inside binds to
@@ -3535,15 +3563,7 @@ class LibraryScreenState extends State<LibraryScreen>
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Icon(
-                                    lib.backend.isGDrive
-                                        ? Icons.add_to_drive_rounded
-                                        : lib.backend.isMega
-                                            ? Icons.cloud_outlined
-                                            : lib.backend.isOneDrive
-                                                ? Icons.cloud_queue_rounded
-                                                : lib.isPodcastLibrary
-                                                    ? Icons.podcasts_rounded
-                                                    : Icons.auto_stories_rounded,
+                                    _libraryPillIcon(lib),
                                     size: 16,
                                     color: cs.onSurfaceVariant,
                                   ),

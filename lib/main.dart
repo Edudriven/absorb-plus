@@ -29,6 +29,7 @@ import 'services/narration_service.dart';
 import 'services/download_service.dart';
 import 'services/progress_sync_service.dart';
 import 'services/local_session_service.dart';
+import 'services/local_library_service.dart';
 import 'services/notification_cover.dart';
 import 'services/equalizer_service.dart';
 import 'services/sleep_timer_service.dart';
@@ -69,6 +70,7 @@ import 'widgets/expressive.dart';
 import 'widgets/beta_logging_notice.dart';
 import 'widgets/setup_link_login.dart';
 import 'widgets/bookorbit_password_session.dart';
+import 'widgets/book_detail_sheet.dart';
 import 'services/app_icon_service.dart';
 
 /// Global notifier so any widget (e.g. settings) can change the theme instantly.
@@ -307,9 +309,7 @@ void main(List<String> args) async {
   BookOrbitApiService.keptNarration = NarrationService.instance.localOverlay;
   ApiService.pageReadElsewhere = NarrationService.pageReadElsewhere;
   if (AppPlatform.isIOS) _wireIosRefreshGuard();
-  try {
-    await NarratedBooks.load().timeout(const Duration(seconds: 2));
-  } catch (_) {}
+  unawaited(NarratedBooks.load().catchError((_) {}));
   final setupLinkStream = AppPlatform.lacksPhonePlugins ? null : AppLinks().uriLinkStream;
 
   // These calls use platform channels that require an Activity. When Android
@@ -322,24 +322,30 @@ void main(List<String> args) async {
     } catch (_) {}
   }
 
-  try {
-    await applyOrientationLock().timeout(const Duration(seconds: 2));
-  } catch (_) {}
-
-  // Known before the first frame: the app is laid out for a remote from the
-  // start on a TV.
-  if (AppPlatform.isAndroid) {
-    try {
-      final info = await DeviceInfoPlugin().androidInfo.timeout(const Duration(seconds: 2));
-      AppPlatform.isTv = info.systemFeatures.contains('android.software.leanback');
-    } catch (_) {}
-    try {
-      final pkg = await PackageInfo.fromPlatform();
-      AppPlatform.isDevFlavor = pkg.packageName.endsWith('.dev');
-    } catch (_) {}
-    // A TV has only the remote, so focus always shows, not only after the
-    // first key press as Flutter assumes.
-    if (AppPlatform.isTv) FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
+  // Run orientation lock, TV detection, and flavor detection in parallel.
+  await Future.wait([
+    () async {
+      try {
+        await applyOrientationLock().timeout(const Duration(seconds: 2));
+      } catch (_) {}
+    }(),
+    if (AppPlatform.isAndroid) ...[
+      () async {
+        try {
+          final info = await DeviceInfoPlugin().androidInfo.timeout(const Duration(seconds: 2));
+          AppPlatform.isTv = info.systemFeatures.contains('android.software.leanback');
+        } catch (_) {}
+      }(),
+      () async {
+        try {
+          final pkg = await PackageInfo.fromPlatform();
+          AppPlatform.isDevFlavor = pkg.packageName.endsWith('.dev');
+        } catch (_) {}
+      }(),
+    ],
+  ]);
+  if (AppPlatform.isTv) {
+    FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
   }
 
   // Load saved theme preference so we render the correct theme immediately
@@ -397,6 +403,11 @@ void main(List<String> args) async {
     LogService().log('[CRASH] Unhandled: $error\n$stack');
     return true;
   };
+
+  // Cap decoded image cache so large cloud book covers don't bloat RSS and
+  // trigger Android low-memory kills.
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 64 * 1024 * 1024;
+  PaintingBinding.instance.imageCache.maximumSize = 150;
 
   // Remove native splash — Flutter will render the AuthGate splash immediately
   if (!AppPlatform.lacksPhonePlugins) {
@@ -845,7 +856,10 @@ class _AuthGateState extends State<AuthGate> {
   Uri? _pendingSetupLink;
   Uri? _activeSetupLink;
   String? _pendingBackupJson;
+  String? _pendingMediaPath;
+  bool _awaitingInitialMedia = false;
   bool _handlingBackupRestore = false;
+  bool _handlingMediaImport = false;
   bool _servicesReady = false;
   bool _handlingSetupLink = false;
 
@@ -860,6 +874,8 @@ class _AuthGateState extends State<AuthGate> {
       _backupIntentChannel.setMethodCallHandler((call) async {
         if (call.method == 'onBackupContent' && call.arguments is String) {
           _queueBackupJson(call.arguments as String);
+        } else if (call.method == 'onMediaFile' && call.arguments is String) {
+          _queueMediaFile(call.arguments as String);
         }
       });
     }
@@ -869,6 +885,151 @@ class _AuthGateState extends State<AuthGate> {
   void _queueBackupJson(String jsonStr) {
     _pendingBackupJson = jsonStr;
     _tryHandlePendingBackup();
+  }
+
+  void _queueMediaFile(String path) {
+    if (mounted) setState(() => _pendingMediaPath = path);
+    _tryHandlePendingMedia();
+  }
+
+  void _tryHandlePendingMedia() {
+    final path = _pendingMediaPath;
+    if (!_servicesReady || _handlingMediaImport || path == null || !mounted) {
+      return;
+    }
+    if (mounted) {
+      setState(() {
+        _pendingMediaPath = null;
+        _handlingMediaImport = true;
+      });
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      try {
+        await _handleImportedMediaFile(path);
+      } finally {
+        if (mounted) setState(() => _handlingMediaImport = false);
+        if (_pendingMediaPath != null) _tryHandlePendingMedia();
+      }
+    });
+  }
+
+  Future<void> _handleImportedMediaFile(String path) async {
+    if (!mounted) return;
+    final fileName = path.split(Platform.pathSeparator).last;
+    final dialogCtx = rootNavigatorKey.currentContext ?? context;
+    // Show non-dismissible loading dialog while the file is being added.
+    var loadingOpen = true;
+    void closeLoading() {
+      if (loadingOpen && dialogCtx.mounted) {
+        loadingOpen = false;
+        Navigator.of(dialogCtx, rootNavigator: true).pop();
+      }
+    }
+    unawaited(showDialog<void>(
+      context: dialogCtx,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(
+            children: [
+              const AdaptiveSpinner(),
+              const SizedBox(width: 16),
+              Expanded(child: Text('Opening "$fileName"...')),
+            ],
+          ),
+        ),
+      ),
+    ));
+    try {
+      final lib = await LocalLibraryService.instance.addLocalFiles(
+        filePaths: [path],
+        libraryName: 'Local Books',
+      );
+      final libId = lib['id']?.toString();
+      final libName = lib['name']?.toString() ?? 'Local Books';
+      String? itemId;
+      if (libId != null && libId.isNotEmpty) {
+        final books = await LocalLibraryService.instance.getLocalBooks(libId);
+        final expectedId = 'local_${path.hashCode.abs()}';
+        for (final b in books) {
+          if (b['id'] == expectedId) {
+            itemId = expectedId;
+            break;
+          }
+          final media = b['media'] as Map<String, dynamic>?;
+          final ebook = media?['ebookFile'] as Map<String, dynamic>?;
+          final tracks = media?['tracks'] as List<dynamic>?;
+          final matchesEbook = ebook?['ino'] == path;
+          final matchesTrack = tracks != null &&
+              tracks.any((t) => t is Map && t['localPath'] == path);
+          if (matchesEbook || matchesTrack) {
+            itemId = b['id']?.toString();
+            break;
+          }
+        }
+        // Fall back: match by (basename, fileSize) in case the file was
+        // deduplicated and the imported path differs from the stored path
+        // (e.g. the ACTION_VIEW copy in filesDir/local_imports vs the
+        // original picked file).
+        if (itemId == null) {
+          try {
+            final importedBasename = path.split(Platform.pathSeparator).last;
+            final importedSize = await File(path).length();
+            for (final b in books) {
+              final media = b['media'] as Map<String, dynamic>?;
+              final tracks = media?['tracks'] as List<dynamic>?;
+              if (tracks != null) {
+                for (final t in tracks) {
+                  if (t is Map) {
+                    final meta = t['metadata'] as Map?;
+                    if (meta?['filename'] == importedBasename &&
+                        meta?['size'] == importedSize) {
+                      itemId = b['id']?.toString();
+                      break;
+                    }
+                  }
+                }
+              }
+              if (itemId != null) break;
+              final ebookFile = media?['ebookFile'] as Map<String, dynamic>?;
+              if (ebookFile != null) {
+                final meta = ebookFile['metadata'] as Map?;
+                if (meta?['filename'] == importedBasename &&
+                    meta?['size'] == importedSize) {
+                  itemId = b['id']?.toString();
+                  break;
+                }
+              }
+            }
+          } catch (_) {}
+        }
+      }
+      LocalLibraryService.onLocalLibrariesUpdated?.call();
+      if (!mounted) return;
+      final libProvider = context.read<LibraryProvider>();
+      await libProvider.loadLibraries();
+      if (libId != null && libId.isNotEmpty) {
+        await libProvider.selectLibrary(libId);
+      }
+      closeLoading();
+      if (!mounted) return;
+      showOverlayToast(
+        context,
+        'Added "$fileName" to $libName',
+        icon: Icons.library_add_check_rounded,
+      );
+      if (itemId != null && itemId.isNotEmpty) {
+        final detailCtx = rootNavigatorKey.currentContext ?? context;
+        if (detailCtx.mounted) {
+          showBookDetailSheet(detailCtx, itemId);
+        }
+      }
+    } catch (e) {
+      debugPrint('[MediaImport] Failed to add opened file to local library: $e');
+    } finally {
+      closeLoading();
+    }
   }
 
   void _tryHandlePendingBackup() {
@@ -1130,6 +1291,40 @@ class _AuthGateState extends State<AuthGate> {
       context.read<AuthProvider>().tryRestoreSession();
     }
 
+    // Check for cold-start intent media/backup BEFORE heavy service init so
+    // the local-book loading overlay renders from frame 1 without blocking on
+    // large file copies on the Android UI thread.
+    if (!AppPlatform.lacksPhonePlugins) {
+      try {
+        final hasMedia = await _backupIntentChannel
+            .invokeMethod<bool>('hasInitialMediaIntent') ?? false;
+        if (hasMedia && mounted) {
+          setState(() => _awaitingInitialMedia = true);
+        }
+        final initialBackup = await _backupIntentChannel
+            .invokeMethod<String>('getInitialBackupContent');
+        if (initialBackup != null && initialBackup.isNotEmpty) {
+          _pendingBackupJson = initialBackup;
+        }
+        unawaited(() async {
+          try {
+            final initialMedia = await _backupIntentChannel
+                .invokeMethod<String>('getInitialMediaFile');
+            if (!mounted) return;
+            setState(() {
+              _awaitingInitialMedia = false;
+              if (initialMedia != null && initialMedia.isNotEmpty) {
+                _pendingMediaPath = initialMedia;
+              }
+            });
+            _tryHandlePendingMedia();
+          } catch (_) {
+            if (mounted) setState(() => _awaitingInitialMedia = false);
+          }
+        }());
+      } catch (_) {}
+    }
+
     // Migrate old auto-play booleans → unified queueMode (one-time, no-op after first run)
     debugPrint('[Init] migrateQueueMode... (${sw.elapsedMilliseconds}ms)');
     await PlayerSettings.migrateQueueMode();
@@ -1174,21 +1369,26 @@ class _AuthGateState extends State<AuthGate> {
     }
     debugPrint('[Init] AudioPlayerService done (${sw.elapsedMilliseconds}ms)');
 
+    // Non-critical: notification permission prompt does not gate any UI.
     if (!AppPlatform.lacksPhonePlugins && !AppPlatform.isTv) {
-      try {
-        await Permission.notification.request();
-      } catch (e) {
-        debugPrint('[Init] Permission request failed: $e');
-      }
+      unawaited(Future(() async {
+        try {
+          await Permission.notification.request();
+        } catch (e) {
+          debugPrint('[Init] Permission request failed: $e');
+        }
+      }));
     }
 
-    // Initialize Chromecast (Android only)
+    // Non-critical: Chromecast discovery runs in the background.
     if (AppPlatform.isAndroid && !AppPlatform.isTv) {
-      try {
-        await ChromecastService().init();
-      } catch (e) {
-        debugPrint('[Init] Chromecast init failed: $e');
-      }
+      unawaited(Future(() async {
+        try {
+          await ChromecastService().init();
+        } catch (e) {
+          debugPrint('[Init] Chromecast init failed: $e');
+        }
+      }));
     }
 
     // Initialize download tracker and progress sync
@@ -1200,10 +1400,11 @@ class _AuthGateState extends State<AuthGate> {
       await ProgressSyncService().migrateOrphanStreamingTime();
       await LocalSessionService().init();
       unawaited(NotificationCover.init());
-      if (!AppPlatform.lacksPhonePlugins) await EqualizerService().init();
+      // Non-critical: equalizer setup does not block audio playback.
+      if (!AppPlatform.lacksPhonePlugins) unawaited(Future(() async { try { await EqualizerService().init(); } catch (_) {} }));
       await SleepTimerService().loadAutoSleepSettings();
-      // Watch for settings changes and pull the synced copy on the way in.
-      await SettingsSyncService().startIfEnabled();
+      // Non-critical: settings sync can proceed in the background.
+      unawaited(Future(() async { try { await SettingsSyncService().startIfEnabled(); } catch (_) {} }));
       unawaited(SettingsSyncService().onAppForegrounded());
       if (AppPlatform.isAndroid && !AppPlatform.isTv) {
         // Pre-populate Android Auto browse tree in background.
@@ -1214,8 +1415,8 @@ class _AuthGateState extends State<AuthGate> {
         CarPlayService().init();
       }
       if (AppPlatform.isMobile && !AppPlatform.isTv) {
-        // Initialize homescreen widget
-        await HomeWidgetService().init();
+        // Non-critical: homescreen widget setup does not block the UI.
+        unawaited(Future(() async { try { await HomeWidgetService().init(); } catch (_) {} }));
       }
       if (AppPlatform.isIOS) {
         // Siri requests wait on this; a Siri launch reaches it headless.
@@ -1228,15 +1429,6 @@ class _AuthGateState extends State<AuthGate> {
       // Depends on AudioPlayerService + HomeWidgetService so they're ready
       // when the shortcut handler fires.
       if (!AppPlatform.lacksPhonePlugins && !AppPlatform.isTv) await QuickActionsService().init();
-      if (!AppPlatform.lacksPhonePlugins) {
-        try {
-          final initialBackup = await _backupIntentChannel
-              .invokeMethod<String>('getInitialBackupContent');
-          if (initialBackup != null && initialBackup.isNotEmpty) {
-            _pendingBackupJson = initialBackup;
-          }
-        } catch (_) {}
-      }
     } catch (e) {
       debugPrint('[Init] Service init failed: $e');
     }
@@ -1244,6 +1436,7 @@ class _AuthGateState extends State<AuthGate> {
     _servicesReady = true;
     _tryHandleSetupLink();
     _tryHandlePendingBackup();
+    _tryHandlePendingMedia();
   }
 
   @override
@@ -1263,15 +1456,75 @@ class _AuthGateState extends State<AuthGate> {
           : const TvPairScreen();
     }
 
+    Widget child;
     if (auth.isAuthenticated || auth.isSignedOut) {
-      return AppShell(
+      child = AppShell(
         key: ValueKey(UserAccountService().activeScopeKey),
         startOnAbsorbing: auth.startOnAbsorbingAfterAccountChange,
         startOnLibrary: auth.startOnLibraryAfterLogin,
       );
+    } else {
+      child = const LoginScreen();
     }
 
-    return const LoginScreen();
+    // Always wrap in a Stack so the _LocalBookLoadingOverlay can appear without
+    // unmounting AppShell (which would reset it to the Absorbing tab).  The
+    // overlay is simply hidden (not in the tree) when no import is in progress.
+    return Stack(
+      children: [
+        child,
+        if (_awaitingInitialMedia || _pendingMediaPath != null || _handlingMediaImport)
+          const _LocalBookLoadingOverlay(),
+      ],
+    );
+  }
+}
+
+/// Full-screen loading overlay shown immediately when a local-book file is
+/// being imported. Rendered in [_AuthGateState.build] from frame 1 so the
+/// user never sees the app first and then a sudden dialog pop-up.
+class _LocalBookLoadingOverlay extends StatelessWidget {
+  const _LocalBookLoadingOverlay();
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final primary = cs.primary;
+    return Material(
+      color: Theme.of(context).scaffoldBackgroundColor.withValues(alpha: 0.92),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Image.asset(
+              'assets/icon/brand_logo.png',
+              width: 72,
+              height: 72,
+              fit: BoxFit.contain,
+            ),
+            const SizedBox(height: 16),
+            Text(
+              'A B S O R B +',
+              style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                color: primary,
+                letterSpacing: 6,
+                fontWeight: FontWeight.w300,
+              ),
+            ),
+            const SizedBox(height: 32),
+            CircularProgressIndicator(color: primary.withValues(alpha: 0.6), strokeWidth: 2.5),
+            const SizedBox(height: 20),
+            Text(
+              'Opening local book…',
+              style: Theme.of(context)
+                  .textTheme
+                  .titleSmall
+                  ?.copyWith(color: cs.onSurface),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 

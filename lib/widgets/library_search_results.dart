@@ -10,6 +10,7 @@ import '../providers/auth_provider.dart';
 import '../providers/library_provider.dart';
 import '../services/audio_player_service.dart';
 import '../services/download_service.dart';
+import '../services/local_library_service.dart';
 import 'author_avatar_image.dart';
 import 'author_books_sheet.dart';
 import 'book_detail_sheet.dart';
@@ -46,7 +47,7 @@ class BookResultTile extends StatelessWidget {
     final authorName = metadata['authorName'] as String? ?? '';
     final lib = context.watch<LibraryProvider>();
     final isExplicit = PlayerSettings.showExplicitBadge && metadata['explicit'] == true;
-    final isDownloaded = itemId != null && DownloadService().isDownloaded(itemId);
+    final isDownloaded = itemId != null && !LocalLibraryService.isLocalItem(itemId) && DownloadService().isDownloaded(itemId);
     final isFinished = itemId != null && lib.getProgressData(itemId)?['isFinished'] == true;
     final isSkimmed = itemId != null && lib.getProgressData(itemId)?['skimmed'] == true;
 

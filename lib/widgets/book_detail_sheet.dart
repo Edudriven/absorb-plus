@@ -247,6 +247,7 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
   bool _isUpdatingProgressDate = false;
   bool _speedAdjustedTime = true;
   double _savedSpeed = 1.0;
+  bool _chaptersExpanded = false;
   // Ebook synthesized from the offline reader cache, for downloads whose
   // persisted metadata predates the trimmed-libraryItem fix. Read-only
   // surfaces fall back to it; Save/Send still need the server's file entry.
@@ -823,6 +824,9 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
         ? lib.getProgress(widget.itemId)
         : lib.getAudioProgress(widget.itemId);
     final auth = context.read<AuthProvider>();
+    final isLocalBook = _item?['isLocal'] == true ||
+        (_item?['libraryId'] as String?)?.startsWith('local_lib_') == true ||
+        widget.itemId.startsWith('local_');
 
     final progressData = lib.getProgressData(widget.itemId);
     final isFinished = progressData?['isFinished'] == true;
@@ -873,11 +877,13 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
                     : BlurPaddedCover(
                         blurChild: CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, 
                           imageUrl: _coverUrl!, fit: BoxFit.cover,
+                          memCacheWidth: 240,
                           httpHeaders: lib.mediaHeaders,
                           errorWidget: (_, __, ___) => const SizedBox.shrink(),
                         ),
                         child: CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, 
                           imageUrl: _coverUrl!, fit: BoxFit.contain,
+                          memCacheWidth: 480,
                           httpHeaders: lib.mediaHeaders,
                           placeholder: (_, __) => const SizedBox(),
                           errorWidget: (_, __, ___) => const SizedBox(),
@@ -888,6 +894,7 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
                         errorBuilder: (_, __, ___) => const SizedBox())
                     : CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, 
                         imageUrl: _coverUrl!, fit: BoxFit.contain,
+                        memCacheWidth: 480,
                         httpHeaders: lib.mediaHeaders,
                         placeholder: (_, __) => const SizedBox(),
                         errorWidget: (_, __, ___) => const SizedBox(),
@@ -1046,7 +1053,7 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
             ),
           );
         })
-      else if (isEbookOnly && ebookFile != null)
+      else if (isEbookOnly && ebookFile != null && !isLocalBook)
         // Ebook-only but not readable in-app (CBR) - can't open it, so the
         // primary action exports the file to the device instead.
         SizedBox(height: 52, child: FilledButton.icon(
@@ -1342,7 +1349,7 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
       ],
       // Primary action row: Download | Fully Absorb | ebook download (ebook-only)
       const SizedBox(height: 12),
-      if (_item?['isDeviceOnly'] == true) ...[
+      if (_item?['isDeviceOnly'] == true && !isLocalBook) ...[
         Container(
           margin: const EdgeInsets.only(bottom: 12),
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -1357,7 +1364,7 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  'Device Only • Removed from Google Drive',
+                  'Device Only • Not on Cloud Storage',
                   style: TextStyle(color: cs.error, fontSize: 12, fontWeight: FontWeight.w600),
                 ),
               ),
@@ -1391,7 +1398,14 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
           ),
           const SizedBox(width: 8),
         ] else if (!isEbookOnly && !AppPlatform.lacksPhonePlugins) ...[
-          Expanded(child: DownloadWideButton(itemId: widget.itemId, coverUrl: _coverUrl, title: title, author: authorName, accent: accent)),
+          Expanded(child: DownloadWideButton(
+            itemId: widget.itemId,
+            coverUrl: _coverUrl,
+            title: title,
+            author: authorName,
+            accent: accent,
+            sizeBytes: ((_item?['media'] as Map<String, dynamic>?)?['size'] as num?)?.toInt(),
+          )),
           const SizedBox(width: 8),
         ],
         Expanded(child: GestureDetector(
@@ -1422,7 +1436,7 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
             ]),
           ),
         )),
-        if (!AppPlatform.lacksPhonePlugins && isEbookOnly && !_lookingForNarration && ebookFile != null && canReadEbook(ebookFile)) ...[
+        if (!AppPlatform.lacksPhonePlugins && isEbookOnly && !_lookingForNarration && ebookFile != null && canReadEbook(ebookFile) && !isLocalBook) ...[
           const SizedBox(width: 8),
           // For ebook-only books the big button above is already "Read", so this
           // slot is the offline download (matching the audiobook download
@@ -1634,8 +1648,18 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
                   ),
                 ),
               ],
-              for (var i = done; i < chapters.length; i++)
-                _chapterRow(context, cs, tt, accent, auth, chapters, i, pos, isActive, title, authorName, duration),
+              // Cap initial render to 25 rows for books with many chapters.
+              // The "Show all" button expands to the full list on demand.
+              if (chapters.length > 30 && !_chaptersExpanded) ...[
+                for (var i = done; i < done + 25 && i < chapters.length; i++)
+                  _chapterRow(context, cs, tt, accent, auth, chapters, i, pos, isActive, title, authorName, duration),
+                TextButton(
+                  onPressed: () => setState(() => _chaptersExpanded = true),
+                  child: Text('Show all ${chapters.length} chapters'),
+                ),
+              ] else
+                for (var i = done; i < chapters.length; i++)
+                  _chapterRow(context, cs, tt, accent, auth, chapters, i, pos, isActive, title, authorName, duration),
             ]);
           },
         ),
@@ -1765,6 +1789,7 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
                   : CachedNetworkImage(
                       imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet,
                       imageUrl: url,
+                      memCacheWidth: 240,
                       httpHeaders: lib.mediaHeaders,
                       fit: BoxFit.cover,
                       placeholder: (_, __) => Container(color: cs.surfaceContainerHighest),
@@ -2087,7 +2112,14 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
             Expanded(child: _quickAbsorbButton(context, cs, tt, auth, accent, onAccent, title, authorName, duration, chapters, isFinished, progress)),
             if (!AppPlatform.lacksPhonePlugins) ...[
               const SizedBox(width: 10),
-              Expanded(child: DownloadWideButton(itemId: widget.itemId, coverUrl: _coverUrl, title: title, author: authorName, accent: accent)),
+              Expanded(child: DownloadWideButton(
+                itemId: widget.itemId,
+                coverUrl: _coverUrl,
+                title: title,
+                author: authorName,
+                accent: accent,
+                sizeBytes: ((_item?['media'] as Map<String, dynamic>?)?['size'] as num?)?.toInt(),
+              )),
             ],
           ])
         else
@@ -2172,7 +2204,10 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
         // Save/Send push the file elsewhere, which needs the server's own file
         // entry (with ino) - the cache-synthesized fallback can't serve them.
         final serverEbookFile = resolveEbookFile(_item);
-        if (!AppPlatform.lacksPhonePlugins && serverEbookFile != null) {
+        final isLocalBook = _item?['isLocal'] == true ||
+            (_item?['libraryId'] as String?)?.startsWith('local_lib_') == true ||
+            widget.itemId.startsWith('local_');
+        if (!AppPlatform.lacksPhonePlugins && serverEbookFile != null && !isLocalBook) {
           add(_ebookSaved ? Icons.download_done_rounded : Icons.save_alt_rounded,
             l.ebookSaveToDevice, () => _saveEbook(context, auth, exportEbookFile(_item) ?? serverEbookFile, title));
         }
@@ -2271,7 +2306,7 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
       img = Image.file(File(url), fit: BoxFit.cover,
         errorBuilder: (_, __, ___) => Container(color: cs.surfaceContainerHighest));
     } else {
-      img = CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, imageUrl: url, fit: BoxFit.cover, httpHeaders: headers,
+      img = CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, imageUrl: url, fit: BoxFit.cover, memCacheWidth: 240, httpHeaders: headers,
         placeholder: (_, __) => Container(color: cs.surfaceContainerHighest),
         errorWidget: (_, __, ___) => Container(color: cs.surfaceContainerHighest));
     }
@@ -4311,10 +4346,13 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
         currentMetadata: (_item?['media'] as Map<String, dynamic>?)?['metadata'] as Map<String, dynamic>?,
         onApplied: () {
           // Reload the item to show the new override, and repaint the
-          // library so the grid/absorbing card pick up the override cover.
+          // library so the grid/absorbing card pick up the override title/author/cover.
           _loadItem();
           if (mounted) {
-            context.read<LibraryProvider>().notifyCoverOverridesChanged();
+            final lib = context.read<LibraryProvider>();
+            lib.notifyCoverOverridesChanged();
+            lib.bumpBooksRevision();
+            unawaited(lib.loadPersonalizedView(force: true));
           }
         },
       ),
@@ -4344,8 +4382,11 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
       setState(() => _hasLocalOverride = false);
       await _loadItem();
       if (context.mounted) {
-        // Repaint the library so the grid/card drop the override cover too.
-        context.read<LibraryProvider>().notifyCoverOverridesChanged();
+        // Repaint the library so the grid/card drop the override title/author/cover too.
+        final lib = context.read<LibraryProvider>();
+        lib.notifyCoverOverridesChanged();
+        lib.bumpBooksRevision();
+        unawaited(lib.loadPersonalizedView(force: true));
         showOverlayToast(
           context,
           l.localMetadataCleared,

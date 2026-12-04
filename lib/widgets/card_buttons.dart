@@ -483,7 +483,8 @@ class CardDownloadButtonInline extends StatelessWidget {
   final bool large;
   final bool compact;
   final bool iconsOnly;
-  const CardDownloadButtonInline({super.key, required this.itemId, this.episodeId, required this.title, this.author, this.coverUrl, required this.accent, this.large = false, this.compact = false, this.iconsOnly = false});
+  final int? sizeBytes;
+  const CardDownloadButtonInline({super.key, required this.itemId, this.episodeId, required this.title, this.author, this.coverUrl, required this.accent, this.large = false, this.compact = false, this.iconsOnly = false, this.sizeBytes});
 
   // Podcast downloads are keyed 'parentId-episodeId'; books use the plain itemId.
   String get _key => episodeId != null ? '$itemId-$episodeId' : itemId;
@@ -590,6 +591,10 @@ class CardDownloadButtonInline extends StatelessWidget {
       final auth = context.read<AuthProvider>();
       final api = auth.apiService;
       if (api == null) return;
+      if (sizeBytes != null && sizeBytes! > 0) {
+        final ok = await confirmLargeDownloadIfNeeded(context, sizeBytes: sizeBytes!, title: title);
+        if (!ok || !context.mounted) return;
+      }
       final error = await dl.downloadItem(api: api, itemId: _key, episodeId: episodeId, title: title, author: author, coverUrl: coverUrl, libraryId: context.read<LibraryProvider>().selectedLibraryId);
       if (error != null && context.mounted) {
         showOverlayToast(context, error, icon: Icons.error_outline_rounded);
@@ -2332,6 +2337,7 @@ class CardActionDelegate {
             itemId: itemId, episodeId: episodeId,
             title: title, author: author, coverUrl: coverUrl,
             accent: accent, large: large, compact: compact, iconsOnly: iconsOnly,
+            sizeBytes: ((item['media'] as Map<String, dynamic>?)?['size'] as num?)?.toInt(),
           ),
         );
       case 'ebook':
@@ -2545,11 +2551,25 @@ class CardActionDelegate {
                   final auth = context.read<AuthProvider>();
                   final api = auth.apiService;
                   if (api == null) return;
-                  dl.downloadItem(api: api, itemId: dlKey, episodeId: episodeId, title: title, author: author, coverUrl: coverUrl, libraryId: context.read<LibraryProvider>().selectedLibraryId).then((error) {
-                    if (error != null && context.mounted) {
-                      showOverlayToast(context, error, icon: Icons.error_outline_rounded);
-                    }
-                  });
+                  final media = item['media'] as Map<String, dynamic>?;
+                  final rawSize = media?['size'];
+                  final itemSizeBytes = rawSize is num ? rawSize.toInt() : 0;
+                  if (itemSizeBytes > 0) {
+                    confirmLargeDownloadIfNeeded(context, sizeBytes: itemSizeBytes, title: title).then((ok) {
+                      if (!ok || !context.mounted) return;
+                      dl.downloadItem(api: api, itemId: dlKey, episodeId: episodeId, title: title, author: author, coverUrl: coverUrl, libraryId: context.read<LibraryProvider>().selectedLibraryId).then((error) {
+                        if (error != null && context.mounted) {
+                          showOverlayToast(context, error, icon: Icons.error_outline_rounded);
+                        }
+                      });
+                    });
+                  } else {
+                    dl.downloadItem(api: api, itemId: dlKey, episodeId: episodeId, title: title, author: author, coverUrl: coverUrl, libraryId: context.read<LibraryProvider>().selectedLibraryId).then((error) {
+                      if (error != null && context.mounted) {
+                        showOverlayToast(context, error, icon: Icons.error_outline_rounded);
+                      }
+                    });
+                  }
                 }
               },
             );

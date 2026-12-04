@@ -55,14 +55,17 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
             </intent-filter>
-            <!-- Open audiobooks (.m4b / audio files) directly from file manager -->
+            <!-- Open supported media files (.mp3, .m4a, .m4b, .epub) directly from file manager -->
             <intent-filter android:label="MyAbsorb">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="file" />
                 <data android:scheme="content" />
-                <data android:mimeType="audio/*" />
+                <data android:mimeType="audio/mpeg" />
+                <data android:mimeType="audio/mp4" />
+                <data android:mimeType="audio/x-m4b" />
+                <data android:mimeType="application/epub+zip" />
             </intent-filter>
             <intent-filter android:label="MyAbsorb">
                 <action android:name="android.intent.action.VIEW" />
@@ -72,8 +75,13 @@
                 <data android:scheme="content" />
                 <data android:mimeType="*/*" />
                 <data android:pathPattern=".*\\.m4b" />
+                <data android:pathPattern=".*\\.M4B" />
                 <data android:pathPattern=".*\\.mp3" />
+                <data android:pathPattern=".*\\.MP3" />
                 <data android:pathPattern=".*\\.m4a" />
+                <data android:pathPattern=".*\\.M4A" />
+                <data android:pathPattern=".*\\.epub" />
+                <data android:pathPattern=".*\\.EPUB" />
             </intent-filter>
             <!-- Open .absorb settings/account backup files directly from file manager -->
             <intent-filter android:label="MyAbsorb Backup">
@@ -84,16 +92,7 @@
                 <data android:scheme="content" />
                 <data android:mimeType="*/*" />
                 <data android:pathPattern=".*\\.absorb" />
-            </intent-filter>
-            <intent-filter android:label="MyAbsorb Backup">
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="file" />
-                <data android:scheme="content" />
-                <data android:mimeType="application/octet-stream" />
-                <data android:mimeType="application/json" />
-                <data android:mimeType="text/plain" />
+                <data android:pathPattern=".*\\.ABSORB" />
             </intent-filter>
         </activity>
 

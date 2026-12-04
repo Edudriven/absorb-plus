@@ -686,57 +686,63 @@ class AuthProvider extends ChangeNotifier {
         // Load local server config
         await _loadLocalServerSettings();
 
-        final reachable = await _pingServers(restoredUrl, sw);
-        _serverReachable = reachable;
-        if (AppPlatform.isWeb && !reachable) {
-          _accessToken = null;
-          _refreshToken = null;
-          _isLegacyToken = false;
-        }
+        // Direct cloud backends (gdrive://, mega://, onedrive://) have no ABS
+        // server to ping or /api/authorize endpoint to call.
+        if (_backend.isDirectCloud) {
+          _serverReachable = true;
+        } else {
+          final reachable = await _pingServers(restoredUrl, sw);
+          _serverReachable = reachable;
+          if (AppPlatform.isWeb && !reachable) {
+            _accessToken = null;
+            _refreshToken = null;
+            _isLegacyToken = false;
+          }
 
-        // Fetch full user info (needed for isAdmin, permissions, etc.)
-        if (reachable) {
-          try {
-            debugPrint('[Auth] fetching /me... (${sw.elapsedMilliseconds}ms)');
-            final api = _createSessionApi(
-              baseUrl: activeServerUrl!,
-              token: savedToken,
-              refreshToken: savedRefreshToken,
-              isLegacyToken: _isLegacyToken,
-            );
-            // Prefer /api/authorize over /api/me because it returns the
-            // full login payload (including ereaderDevices) — /api/me drops
-            // those extras. Fall back to /api/me if authorize fails (older
-            // server versions).
-            final auth = await api.authorize();
-            if (auth != null) {
-              final user = auth['user'] as Map<String, dynamic>?;
-              if (user != null) {
-                _userJson = user;
-                _userId = user['id'] as String?;
-              }
-              final devicesRaw = auth['ereaderDevices'] as List<dynamic>?;
-              if (devicesRaw != null) {
-                _ereaderDevices = devicesRaw.cast<Map<String, dynamic>>();
-                await _persistEreaderDevices();
-              }
-              _applyAuthorizeServerInfo(auth, activeServerUrl!);
-              final defaultLib = auth['userDefaultLibraryId'] as String?;
-              if (defaultLib != null) _defaultLibraryId = defaultLib;
-            } else {
-              final me = await api.getMe();
-              if (me != null) {
-                _userJson = me;
-                _userId = me['id'] as String?;
+          // Fetch full user info (needed for isAdmin, permissions, etc.)
+          if (reachable) {
+            try {
+              debugPrint('[Auth] fetching /me... (${sw.elapsedMilliseconds}ms)');
+              final api = _createSessionApi(
+                baseUrl: activeServerUrl!,
+                token: savedToken,
+                refreshToken: savedRefreshToken,
+                isLegacyToken: _isLegacyToken,
+              );
+              // Prefer /api/authorize over /api/me because it returns the
+              // full login payload (including ereaderDevices) — /api/me drops
+              // those extras. Fall back to /api/me if authorize fails (older
+              // server versions).
+              final auth = await api.authorize();
+              if (auth != null) {
+                final user = auth['user'] as Map<String, dynamic>?;
+                if (user != null) {
+                  _userJson = user;
+                  _userId = user['id'] as String?;
+                }
+                final devicesRaw = auth['ereaderDevices'] as List<dynamic>?;
+                if (devicesRaw != null) {
+                  _ereaderDevices = devicesRaw.cast<Map<String, dynamic>>();
+                  await _persistEreaderDevices();
+                }
+                _applyAuthorizeServerInfo(auth, activeServerUrl!);
+                final defaultLib = auth['userDefaultLibraryId'] as String?;
+                if (defaultLib != null) _defaultLibraryId = defaultLib;
               } else {
-                debugPrint('[Auth] /me returned null (token may be invalid)');
+                final me = await api.getMe();
+                if (me != null) {
+                  _userJson = me;
+                  _userId = me['id'] as String?;
+                } else {
+                  debugPrint('[Auth] /me returned null (token may be invalid)');
+                }
               }
-            }
-            debugPrint(
-              '[Auth] authorize/me done (${sw.elapsedMilliseconds}ms)',
-            );
-          } catch (_) {}
-          _fetchServerVersion(activeServerUrl!);
+              debugPrint(
+                '[Auth] authorize/me done (${sw.elapsedMilliseconds}ms)',
+              );
+            } catch (_) {}
+            _fetchServerVersion(activeServerUrl!);
+          }
         }
       } else if (savedUrl != null) {
         // A rejected refresh clears credentials but keeps enough identity to

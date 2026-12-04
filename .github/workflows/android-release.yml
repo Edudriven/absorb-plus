@@ -10,6 +10,9 @@ name: Android Release
 # into a temp file at build time. See repo secrets for the password/alias values.
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       prerelease:
@@ -20,6 +23,7 @@ on:
 
 jobs:
   build:
+    if: github.repository == 'Edudriven/absorb-plus'
     name: Build APK + AAB, publish to GitHub
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -63,7 +67,30 @@ jobs:
             echo "fname=${BASE}" >> "$GITHUB_OUTPUT"
           fi
           echo "raw=$RAW" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
           echo "pre=$PRE" >> "$GITHUB_OUTPUT"
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+          v = os.environ["VERSION_NAME"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^##\s+v?{re.escape(v)}\b.*?\n(.*?)(?=^##\s+|\Z)",
+              re.M | re.S,
+          )
+          m = pattern.search(text)
+          if not m:
+              m = re.search(r"^##\s+v?\d+\.\d+\.\d+.*?\n(.*?)(?=^##\s+|\Z)", text, re.M | re.S)
+          notes = m.group(1).strip() if m else f"Release v{v}"
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
+          out.write_text(notes + "\n", encoding="utf-8")
+          print(notes)
+          PY
 
       - name: Notify Discord (build started)
         if: env.DISCORD_WEBHOOK_URL != ''
@@ -77,26 +104,42 @@ jobs:
             -d "{\"embeds\":[{\"title\":\"Build started\",\"description\":\"**Android Release** v$VERSION\\n[Build log]($RUN_URL)\",\"color\":3447003}]}" \
             > /dev/null 2>&1 || true
 
-      - name: Set up Android signing
+      - name: Set up Android signing & Google Services
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/absorb-upload-key.jks"
-          cat > android/key.properties <<EOF
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/absorb-upload-key.jks"
+            cat > android/key.properties <<EOF
           storePassword=$ANDROID_KEYSTORE_PASSWORD
           keyPassword=$ANDROID_KEY_PASSWORD
           keyAlias=$ANDROID_KEY_ALIAS
           storeFile=$RUNNER_TEMP/absorb-upload-key.jks
           EOF
+          else
+            echo "ANDROID_KEYSTORE_BASE64 not set; skipping release signing setup."
+          fi
+          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > android/app/google-services.json
+          else
+            echo "ERROR: GOOGLE_SERVICES_JSON_BASE64 secret is required."
+            exit 1
+          fi
+
+      - name: Patch pub-cache proguard-android.txt and CI Gradle JVM memory
+        run: |
+          flutter pub get
+          find "${PUB_CACHE:-$HOME/.pub-cache}/hosted" -name "build.gradle*" -exec sed -i "s/proguard-android\.txt/proguard-android-optimize.txt/g" {} +
+          sed -i 's/^org\.gradle\.jvmargs=.*/org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8/' android/gradle.properties
 
       - name: Build universal and split GitHub APKs
+        env:
+          GRADLE_OPTS: "-Xmx4g -Dorg.gradle.workers.max=4"
         run: bash scripts/build-github-apks
-
-      - name: Build Play Store AAB
-        run: flutter build appbundle --release --flavor playstore --dart-define=PLAYSTORE_BUILD=true
 
       - name: Rename release artifacts
         env:
@@ -108,33 +151,31 @@ jobs:
               mv "$apk" "${apk%.apk}-pre.apk"
             done
           fi
-          AAB_SRC=$(ls build/app/outputs/bundle/playstoreRelease/*.aab | head -1)
-          mv "$AAB_SRC" "build/app/outputs/bundle/playstoreRelease/${FNAME}.aab"
 
-      - name: Upload APK + AAB to GitHub draft release
+      - name: Publish APK assets + release notes to GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION_TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
           PRE: ${{ steps.version.outputs.pre }}
         run: |
           shopt -s nullglob
           UNIVERSAL=(build/app/outputs/apk/github/release/*-universal*.apk)
           ALL_APKS=(build/app/outputs/apk/github/release/*.apk)
-          AAB=(build/app/outputs/bundle/playstoreRelease/*.aab)
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          TITLE="Absorb+ v${VERSION_NAME}"
           [ "${#UNIVERSAL[@]}" -eq 1 ] || { echo "Universal APK missing"; exit 1; }
           if gh release view "$VERSION_TAG" &>/dev/null; then
+            gh release edit "$VERSION_TAG" --title "$TITLE" --notes-file "$NOTES_FILE"
             gh release upload "$VERSION_TAG" "${UNIVERSAL[0]}" --clobber
           else
-            CREATE_ARGS=(--draft --title "$VERSION_TAG")
+            CREATE_ARGS=(--title "$TITLE" --notes-file "$NOTES_FILE")
             [ "$PRE" = "true" ] && CREATE_ARGS+=(--prerelease)
             gh release create "$VERSION_TAG" "${UNIVERSAL[0]}" "${CREATE_ARGS[@]}"
           fi
           for apk in "${ALL_APKS[@]}"; do
             [ "$apk" = "${UNIVERSAL[0]}" ] && continue
             gh release upload "$VERSION_TAG" "$apk" --clobber
-          done
-          for aab in "${AAB[@]}"; do
-            gh release upload "$VERSION_TAG" "$aab" --clobber
           done
 
       - name: Notify Discord (build finished)

@@ -5,12 +5,40 @@ import '../l10n/app_localizations.dart';
 import '../providers/auth_provider.dart';
 import '../providers/library_provider.dart';
 import '../services/gdrive_api_service.dart';
+import '../services/local_library_service.dart';
+import '../services/mega/mega_api_service.dart';
 import '../widgets/absorb_page_header.dart';
 import '../widgets/gdrive_folder_picker.dart';
 import '../widgets/mega_folder_picker.dart';
 import '../widgets/onedrive_folder_picker.dart';
 import '../widgets/overlay_toast.dart';
 import 'admin_library_edit_screen.dart';
+
+/// Map an Audiobookshelf library icon name (or null) to a [IconData].
+IconData _libraryIcon(String? iconName, {bool isPodcast = false}) {
+  if (isPodcast) return Icons.podcasts_rounded;
+  switch (iconName) {
+    case 'database':
+      return Icons.storage_rounded;
+    case 'audiobookshelf':
+    case 'headphones':
+      return Icons.headphones_rounded;
+    case 'book':
+      return Icons.menu_book_rounded;
+    case 'books':
+      return Icons.auto_stories_rounded;
+    case 'podcast':
+      return Icons.podcasts_rounded;
+    case 'folder':
+      return Icons.folder_rounded;
+    case 'music':
+      return Icons.music_note_rounded;
+    case 'microphone':
+      return Icons.mic_rounded;
+    default:
+      return Icons.menu_book_rounded;
+  }
+}
 
 /// Library management: list, reorder (drag), create, edit, delete.
 class AdminLibrariesScreen extends StatefulWidget {
@@ -84,21 +112,49 @@ class _AdminLibrariesScreenState extends State<AdminLibrariesScreen> {
       context,
       MaterialPageRoute(builder: (_) => AdminLibraryEditScreen(library: library)),
     );
-    if (changed == true) _refresh();
+    if (changed == true && mounted) {
+      await context.read<LibraryProvider>().loadLibraries();
+      _refresh();
+    }
   }
 
   Future<void> _delete(Map<String, dynamic> lib) async {
     final l = AppLocalizations.of(context)!;
+    final auth = context.read<AuthProvider>();
     final libId = lib['id']?.toString() ?? '';
-    final count = await GDriveApiService.getLibraryBooksCount(libId);
+    final libName = lib['name']?.toString() ?? libId;
+    final isPodcast = lib['mediaType'] == 'podcast';
+
+    // Determine book count across whichever backend owns this library.
+    int count = 0;
+    if (libId.startsWith('local_lib_') || lib['type'] == 'local') {
+      count = await LocalLibraryService.instance.getLocalLibraryBooksCount(libId);
+    } else if (auth.backend.isMega) {
+      count = await MegaApiService.getLibraryBooksCount(libId);
+    } else if (auth.backend.isOneDrive) {
+      count = 0; // OneDrive does not expose a cheap count endpoint
+    } else if (auth.backend.isGDrive) {
+      count = await GDriveApiService.getLibraryBooksCount(libId);
+    } else {
+      // Audiobookshelf / BookOrbit: use the stats endpoint.
+      final api = auth.apiService;
+      if (api != null) {
+        final stats = await api.getLibraryStats(libId);
+        count = (stats?['numAudiobooks'] as num?)?.toInt() ??
+            (stats?['numBooks'] as num?)?.toInt() ??
+            (stats?['numItems'] as num?)?.toInt() ??
+            0;
+      }
+    }
+
     if (!mounted) return;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(l.libDeleteTitle),
         content: Text(
-          count > 0
-              ? 'Remove library "${lib['name']}" from MyAbsorb?\n\nThis will remove $count book(s) from your library. Your underlying files will remain untouched.'
+          count > 0 || !isPodcast
+              ? 'Remove library "$libName" from MyAbsorb?\n\nThis will remove $count book(s) from your library. Your underlying files will remain untouched.'
               : l.libDeleteBody,
         ),
         actions: [
@@ -169,8 +225,10 @@ class _AdminLibrariesScreenState extends State<AdminLibrariesScreen> {
                             color: cs.surfaceContainerHigh, borderRadius: BorderRadius.circular(16)),
                         child: ListTile(
                           onTap: () => _openEditor(lib),
-                          leading: Icon(isPodcast ? Icons.podcasts_rounded : Icons.menu_book_rounded,
-                              color: cs.primary),
+                          leading: Icon(
+                            _libraryIcon(lib['icon'] as String?, isPodcast: isPodcast),
+                            color: cs.primary,
+                          ),
                           title: Text(lib['name']?.toString() ?? '–',
                               style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
                           subtitle: Text(

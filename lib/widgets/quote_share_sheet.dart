@@ -170,8 +170,11 @@ class _QuoteShareSheetState extends State<_QuoteShareSheet> {
       final boundary =
           _cardKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
       if (boundary == null) throw StateError('no card to capture');
+      // Wait for the frame to settle before capturing
+      await WidgetsBinding.instance.endOfFrame;
       // Export at a fixed width so the picture looks the same off any phone.
-      final pixelRatio = (1080 / boundary.size.width).clamp(1.0, 4.0);
+      // Clamp pixel ratio to avoid GPU overflow on Android Impeller.
+      final pixelRatio = (1080 / boundary.size.width).clamp(1.0, 2.5);
       final image = await boundary.toImage(pixelRatio: pixelRatio);
       final data = await image.toByteData(format: ui.ImageByteFormat.png);
       image.dispose();
@@ -448,10 +451,14 @@ class _QuoteCard extends StatelessWidget {
         ),
       ];
       final veil = _veilOpacity();
+      // Cap blur sigma to avoid GPU corruption on Android Impeller
+      final blurSigma = (w * 0.02).clamp(2.0, 10.0);
 
       return ClipRRect(
         borderRadius: BorderRadius.circular(18),
         child: Stack(fit: StackFit.expand, children: [
+          // Opaque base layer to prevent GPU corruption with transparent backing
+          _plainBackground(),
           if (cover != null)
             backdrop == _QuoteBackdrop.blur
                 // Scaled up a touch so the blur's soft edge stays outside the
@@ -460,24 +467,24 @@ class _QuoteCard extends StatelessWidget {
                     scale: 1.1,
                     child: ImageFiltered(
                       imageFilter: ui.ImageFilter.blur(
-                        sigmaX: w * 0.022,
-                        sigmaY: w * 0.022,
+                        sigmaX: blurSigma,
+                        sigmaY: blurSigma,
                         tileMode: TileMode.clamp,
                       ),
                       child: Image(
                         image: cover!,
                         fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => _plainBackground(),
+                        filterQuality: FilterQuality.medium,
+                        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
                       ),
                     ),
                   )
                 : Image(
                     image: cover!,
                     fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => _plainBackground(),
-                  )
-          else
-            _plainBackground(),
+                    filterQuality: FilterQuality.medium,
+                    errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                  ),
           if (veil > 0)
             ColoredBox(
               color: (_light ? Colors.black : Colors.white)

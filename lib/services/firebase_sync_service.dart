@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'metadata_override_service.dart';
 
 /// Progress record stored in memory and synced to Firestore.
 class CloudBookProgress {
@@ -88,6 +89,9 @@ class CloudBookProgress {
 class FirebaseSyncService {
   static final FirebaseSyncService instance = FirebaseSyncService._();
   FirebaseSyncService._();
+
+  /// Called after libraries and overrides are hydrated from the cloud on startup.
+  static VoidCallback? onCloudLibrariesHydrated;
 
   FirebaseFirestore? _firestore;
   bool _initialized = false;
@@ -321,6 +325,17 @@ class FirebaseSyncService {
       } catch (gErr) {
         debugPrint('[FirebaseSync] GDrive books hydration notice: $gErr');
       }
+
+      // Restore metadata overrides and merge into MetadataOverrideService
+      try {
+        final cloudOverrides = await restoreMetadataOverridesFromCloud();
+        if (cloudOverrides.isNotEmpty) {
+          await MetadataOverrideService().mergeFromCloud(cloudOverrides);
+        }
+      } catch (oErr) {
+        debugPrint('[FirebaseSync] Metadata overrides hydration notice: $oErr');
+      }
+      onCloudLibrariesHydrated?.call();
     } catch (e) {
       debugPrint('[FirebaseSync] Hydration failed: $e');
     }
@@ -628,6 +643,92 @@ class FirebaseSyncService {
     } catch (e) {
       debugPrint('[FirebaseSync] Failed to restore libraries: $e');
       return [];
+    }
+  }
+
+  // ─── Metadata Overrides Cloud Sync ────────────────────────────────
+
+  /// Sync a user-edited metadata override for a book to Firestore.
+  /// Skips items whose id starts with 'local_' (device-only).
+  /// Omits coverUrl when it is a local filesystem path (starts with '/' or
+  /// 'file://') so device-local paths do not break other devices; http/https
+  /// cover URLs and all text fields are uploaded unchanged.
+  Future<void> syncMetadataOverride(
+      String itemId, Map<String, dynamic> override) async {
+    if (itemId.startsWith('local_')) return;
+    final uid = _currentUid;
+    if (uid == null || !isReady) return;
+
+    try {
+      final payload = Map<String, dynamic>.from(override);
+
+      // Strip device-local cover paths — keep only remote URLs.
+      final coverUrl = payload['coverUrl'] as String?;
+      if (coverUrl != null &&
+          (coverUrl.startsWith('/') || coverUrl.startsWith('file://'))) {
+        payload.remove('coverUrl');
+      }
+
+      payload['itemId'] = itemId;
+      payload['updatedAt'] = FieldValue.serverTimestamp();
+
+      final sanitizedId = _sanitizeDocId(itemId);
+      await _firestore!
+          .collection('users')
+          .doc(uid)
+          .collection('metadata_overrides')
+          .doc(sanitizedId)
+          .set(payload, SetOptions(merge: true));
+      debugPrint('[FirebaseSync] Metadata override synced for $itemId');
+    } catch (e) {
+      debugPrint('[FirebaseSync] Failed to sync metadata override for $itemId: $e');
+    }
+  }
+
+  /// Delete a metadata override from Firestore.
+  Future<void> removeMetadataOverrideFromCloud(String itemId) async {
+    if (itemId.startsWith('local_')) return;
+    final uid = _currentUid;
+    if (uid == null || !isReady) return;
+
+    try {
+      final sanitizedId = _sanitizeDocId(itemId);
+      await _firestore!
+          .collection('users')
+          .doc(uid)
+          .collection('metadata_overrides')
+          .doc(sanitizedId)
+          .delete();
+      debugPrint('[FirebaseSync] Metadata override removed for $itemId');
+    } catch (e) {
+      debugPrint('[FirebaseSync] Failed to remove metadata override for $itemId: $e');
+    }
+  }
+
+  /// Fetch all metadata overrides from Firestore.
+  Future<Map<String, Map<String, dynamic>>> restoreMetadataOverridesFromCloud() async {
+    final uid = _currentUid;
+    if (uid == null || !isReady) return {};
+
+    try {
+      final snapshot = await _firestore!
+          .collection('users')
+          .doc(uid)
+          .collection('metadata_overrides')
+          .get(const GetOptions(source: Source.serverAndCache));
+
+      final results = <String, Map<String, dynamic>>{};
+      for (final doc in snapshot.docs) {
+        final data = doc.data();
+        data.remove('updatedAt');
+        final key = (data['itemId'] as String?) ?? doc.id;
+        results[key] = data;
+      }
+      debugPrint('[FirebaseSync] Restored ${results.length} metadata override(s) from Cloud.');
+      return results;
+    } catch (e) {
+      debugPrint('[FirebaseSync] Failed to restore metadata overrides: $e');
+      return {};
     }
   }
 

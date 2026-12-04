@@ -2210,6 +2210,15 @@ function previous() {
   }
 }
 
+// One round trip from the host instead of clearSelection() + next(): the
+// reader asked for this turn, so a stale selection is dropped here and the
+// page turns in the same script call.
+function absorbTurn(forward) {
+  if (hasActiveSelection()) clearSelection();
+  if (forward) next(); else previous();
+}
+window.absorbTurn = absorbTurn;
+
 // Absorb patch: page turns. "slide" moves the page sideways and follows a
 // finger dragging it; "none" turns at once. "curl" is drawn by the app over
 // pictures of the page, so here the page turns at once and sideways drags are

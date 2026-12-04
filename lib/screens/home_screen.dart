@@ -13,6 +13,7 @@ import '../providers/auth_provider.dart';
 import '../providers/library_provider.dart';
 import '../services/api_service.dart';
 import '../services/gdrive_api_service.dart';
+import '../services/local_library_service.dart';
 import '../services/audio_player_service.dart';
 import '../services/download_service.dart';
 import '../services/ebook_cache.dart';
@@ -685,15 +686,28 @@ class HomeScreenState extends State<HomeScreen>
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     Icon(
-                                      lib.backend.isGDrive
-                                          ? Icons.add_to_drive_rounded
-                                          : lib.backend.isMega
-                                              ? Icons.cloud_outlined
-                                              : lib.backend.isOneDrive
-                                                  ? Icons.cloud_queue_rounded
-                                                  : lib.isPodcastLibrary
-                                                      ? Icons.podcasts_rounded
-                                                      : Icons.auto_stories_rounded,
+                                      () {
+                                        final customIcon = lib.selectedLibrary?['icon'] as String?;
+                                        if (!lib.isPodcastLibrary &&
+                                            customIcon != null &&
+                                            customIcon.isNotEmpty &&
+                                            customIcon != 'audiobookshelf' &&
+                                            customIcon != 'database' &&
+                                            customIcon != 'podcast') {
+                                          return libraryIconData(customIcon, isPodcast: lib.isPodcastLibrary);
+                                        }
+                                        return lib.isPodcastLibrary
+                                            ? Icons.podcasts_rounded
+                                            : LocalLibraryService.isLocalLibrary(lib.selectedLibraryId)
+                                                ? Icons.phone_android_rounded
+                                                : lib.backend.isGDrive
+                                                    ? Icons.add_to_drive_rounded
+                                                    : lib.backend.isMega
+                                                        ? Icons.cloud_outlined
+                                                        : lib.backend.isOneDrive
+                                                            ? Icons.cloud_queue_rounded
+                                                            : Icons.auto_stories_rounded;
+                                      }(),
                                       size: 16,
                                       color: cs.onSurfaceVariant,
                                     ),

@@ -1103,6 +1103,8 @@ class GDriveApiService extends ApiService
   static final Map<String, String> _libraryErrors = {};
   static String? getLibraryError(String libraryId) => _libraryErrors[libraryId];
   static void clearLibraryError(String libraryId) => _libraryErrors.remove(libraryId);
+  static DateTime? _lastCloudLibsSyncAt;
+  static bool _syncingCloudLibs = false;
 
   static void initConnectivity() {
     Connectivity().onConnectivityChanged.listen((results) {
@@ -1116,13 +1118,62 @@ class GDriveApiService extends ApiService
   static Future<List<Map<String, dynamic>>> loadSavedLibraries() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_librariesPrefsKey);
+    var list = <Map<String, dynamic>>[];
     if (raw != null) {
       try {
-        final list = (jsonDecode(raw) as List<dynamic>)
+        list = (jsonDecode(raw) as List<dynamic>)
             .map((e) => Map<String, dynamic>.from(e as Map))
             .toList();
-        if (list.isNotEmpty) {
-          final hasPodcast = list.any((l) => l['id'] == PodcastFeedService.podcastLibraryId);
+      } catch (e) {
+        debugPrint('[GDriveAPI] Error decoding saved libraries: $e');
+      }
+    }
+
+    final shouldSync = FirebaseSyncService.instance.isReady &&
+        !_syncingCloudLibs &&
+        (_lastCloudLibsSyncAt == null ||
+            DateTime.now().difference(_lastCloudLibsSyncAt!) >
+                const Duration(seconds: 30));
+
+    if (shouldSync) {
+      _syncingCloudLibs = true;
+      _lastCloudLibsSyncAt = DateTime.now();
+      try {
+        unawaited(
+          FirebaseSyncService.instance.restoreDirectCloudFeaturesFromCloud().then(
+            (d) => d != null ? DirectCloudFeatures.instance.importSyncPayload(d) : null,
+          ),
+        );
+        final cloudLibs =
+            await FirebaseSyncService.instance.restoreLibrariesFromCloud();
+        if (cloudLibs.isNotEmpty) {
+          var changed = false;
+          for (final cloud in cloudLibs) {
+            final cloudId = cloud['id'] as String?;
+            if (cloudId == null || cloudId.isEmpty) continue;
+            final idx = list.indexWhere((l) => l['id'] == cloudId);
+            if (idx == -1) {
+              list.add(cloud);
+              changed = true;
+            } else {
+              final local = list[idx];
+              final updatedName = cloud['name'];
+              final updatedFolders = cloud['folders'];
+              if (updatedName != null && updatedName != local['name']) {
+                list[idx] = Map<String, dynamic>.from(local)
+                  ..['name'] = updatedName
+                  ..['folders'] = updatedFolders ?? local['folders'];
+                changed = true;
+              } else if (updatedFolders != null &&
+                  updatedFolders.toString() != local['folders'].toString()) {
+                list[idx] = Map<String, dynamic>.from(local)
+                  ..['folders'] = updatedFolders;
+                changed = true;
+              }
+            }
+          }
+          final hasPodcast =
+              list.any((l) => l['id'] == PodcastFeedService.podcastLibraryId);
           if (!hasPodcast) {
             list.add({
               'id': PodcastFeedService.podcastLibraryId,
@@ -1131,36 +1182,33 @@ class GDriveApiService extends ApiService
               'icon': 'podcast',
               'folders': [],
             });
+            changed = true;
+          }
+          if (changed) {
+            await saveLibraries(list);
           }
           return list;
         }
-      } catch (e) {
-        debugPrint('[GDriveAPI] Error decoding saved libraries: $e');
+      } finally {
+        _syncingCloudLibs = false;
       }
     }
 
-    if (FirebaseSyncService.instance.isReady) {
-      unawaited(
-        FirebaseSyncService.instance.restoreDirectCloudFeaturesFromCloud().then(
-          (d) => d != null ? DirectCloudFeatures.instance.importSyncPayload(d) : null,
-        ),
-      );
-      final cloudLibs = await FirebaseSyncService.instance.restoreLibrariesFromCloud();
-      if (cloudLibs.isNotEmpty) {
-        final hasPodcast = cloudLibs.any((l) => l['id'] == PodcastFeedService.podcastLibraryId);
-        if (!hasPodcast) {
-          cloudLibs.add({
-            'id': PodcastFeedService.podcastLibraryId,
-            'name': 'Podcasts',
-            'mediaType': 'podcast',
-            'icon': 'podcast',
-            'folders': [],
-          });
-        }
-        await saveLibraries(cloudLibs);
-        return cloudLibs;
+    if (list.isNotEmpty) {
+      final hasPodcast =
+          list.any((l) => l['id'] == PodcastFeedService.podcastLibraryId);
+      if (!hasPodcast) {
+        list.add({
+          'id': PodcastFeedService.podcastLibraryId,
+          'name': 'Podcasts',
+          'mediaType': 'podcast',
+          'icon': 'podcast',
+          'folders': [],
+        });
       }
+      return list;
     }
+
     return [
       {
         'id': PodcastFeedService.podcastLibraryId,
@@ -2434,6 +2482,10 @@ class GDriveApiService extends ApiService
 
   @override
   Future<List<Map<String, dynamic>>> getLibraryAuthors(String libraryId) async {
+    if (LocalLibraryService.isLocalLibrary(libraryId)) {
+      final list = await LocalLibraryService.instance.getLocalAuthors(libraryId);
+      return list.cast<Map<String, dynamic>>();
+    }
     final books = await _loadOrScanBooksForLibrary(libraryId);
     final authorMap = <String, int>{};
     for (final b in books) {
@@ -2487,6 +2539,14 @@ class GDriveApiService extends ApiService
     String authorId, {
     String? libraryId,
   }) async {
+    // Delegate to local library service for local libraries or local author ids.
+    if ((libraryId != null && LocalLibraryService.isLocalLibrary(libraryId)) ||
+        authorId.startsWith('author_')) {
+      final localResult = await LocalLibraryService.instance
+          .getLocalAuthorById(authorId, libraryId: libraryId);
+      if (localResult != null) return localResult;
+    }
+
     String targetAuthor = authorId;
     if (targetAuthor.startsWith('author_')) {
       targetAuthor = targetAuthor.substring('author_'.length);
@@ -2825,6 +2885,9 @@ class GDriveApiService extends ApiService
     final overrideCover = MetadataOverrideService().coverUrlFor(itemId);
     if (overrideCover != null && overrideCover.isNotEmpty) {
       return overrideCover;
+    }
+    if (itemId.startsWith('local_')) {
+      return LocalLibraryService.instance.getLocalCoverPath(itemId) ?? '';
     }
     final podShow = PodcastFeedService.instance.findShow(itemId);
     if (podShow != null && podShow.coverUrl.isNotEmpty) {
@@ -3716,6 +3779,11 @@ class GDriveApiService extends ApiService
     String query, {
     int limit = 25,
   }) async {
+    if (LocalLibraryService.isLocalLibrary(libraryId)) {
+      return LocalLibraryService.instance
+          .searchLocalLibrary(libraryId, query, limit: limit);
+    }
+
     final books = await _loadOrScanBooksForLibrary(libraryId);
     final q = query.toLowerCase().trim();
     if (q.isEmpty) {
@@ -4325,6 +4393,10 @@ class GDriveApiService extends ApiService
       await PodcastFeedService.instance.unsubscribe(itemId);
       return 200;
     }
+    if (LocalLibraryService.isLocalItem(itemId)) {
+      final ok = await LocalLibraryService.instance.removeLocalBook(itemId);
+      return ok ? 200 : 404;
+    }
     final ok = await removeBookLocally(itemId);
     return ok ? 200 : 404;
   }
@@ -4703,7 +4775,11 @@ class GDriveApiService extends ApiService
   Future<int> deleteLibraryItems(List<String> itemIds, {bool hard = false}) async {
     int count = 0;
     for (final id in itemIds) {
-      if (await removeBookLocally(id)) count++;
+      if (LocalLibraryService.isLocalItem(id)) {
+        if (await LocalLibraryService.instance.removeLocalBook(id)) count++;
+      } else if (await removeBookLocally(id)) {
+        count++;
+      }
     }
     return count > 0 ? 200 : 404;
   }

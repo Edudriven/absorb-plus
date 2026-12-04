@@ -25,6 +25,7 @@ import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:cached_network_image_platform_interface/cached_network_image_platform_interface.dart'
     show ImageRenderMethodForWeb;
+import '../utils/absorbing_list.dart';
 import '../utils/cover_accent.dart';
 import '../main.dart'
     show snappyTransitionsNotifier, einkModeNotifier, coverSeedNotifier, rootNavigatorKey, applyOrientationLock, applyEinkModeTheme;
@@ -940,8 +941,38 @@ class _AppShellState extends State<AppShell>
     super.dispose();
   }
 
+  bool _checkedColdStartEmptyAbsorbing = false;
+
   void _onLibraryChanged() {
     if (!mounted) return;
+    final lib = context.read<LibraryProvider>();
+    if (!_checkedColdStartEmptyAbsorbing &&
+        lib.hasLoadedLibraries &&
+        !lib.isLoading) {
+      _checkedColdStartEmptyAbsorbing = true;
+      if (_currentIndex == 2 &&
+          !widget.startOnAbsorbing &&
+          !AppPlatform.lacksPhonePlugins &&
+          !_player.hasBook &&
+          !_cast.isCasting) {
+        unawaited(() async {
+          final merge = await PlayerSettings.getMergeAbsorbingLibraries();
+          if (!mounted || _currentIndex != 2) return;
+          final absorbingBooks = buildAbsorbingList(
+            lib,
+            player: _player,
+            cast: _cast,
+            mergeLibraries: merge,
+          );
+          if (absorbingBooks.isEmpty) {
+            setState(() => _currentIndex = 1);
+            _syncPlayerOnScreen();
+            _ensurePageBuilt(1);
+            _restoreBookLibraryForCurrentTab(restoreLibraryPage: true);
+          }
+        }());
+      }
+    }
     // Re-derive cover scheme whenever absorbing list changes so the app
     // theme always reflects the current [0] book.
     _deriveCoverScheme();

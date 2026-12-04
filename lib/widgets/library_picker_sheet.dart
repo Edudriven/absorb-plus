@@ -16,6 +16,33 @@ import 'mega_folder_picker.dart';
 import 'onedrive_folder_picker.dart';
 import 'podcast_search_sheet.dart';
 
+/// Map an Audiobookshelf library icon name (or null) to a [IconData].
+/// Mirrors the mapping in AdminLibrariesScreen so both surfaces agree.
+IconData libraryIconData(String? iconName, {bool isPodcast = false}) {
+  if (isPodcast) return Icons.podcasts_rounded;
+  switch (iconName) {
+    case 'database':
+      return Icons.storage_rounded;
+    case 'audiobookshelf':
+    case 'headphones':
+      return Icons.headphones_rounded;
+    case 'book':
+      return Icons.menu_book_rounded;
+    case 'books':
+      return Icons.auto_stories_rounded;
+    case 'podcast':
+      return Icons.podcasts_rounded;
+    case 'folder':
+      return Icons.folder_rounded;
+    case 'music':
+      return Icons.music_note_rounded;
+    case 'microphone':
+      return Icons.mic_rounded;
+    default:
+      return Icons.auto_stories_rounded;
+  }
+}
+
 Future<bool> _ensureStoragePermissions() async {
   if (Platform.isAndroid) {
     var manageStatus = await Permission.manageExternalStorage.status;
@@ -95,10 +122,8 @@ Future<void> _pickAndAddLocalContent(
         libraryId: targetLibraryId,
       );
       await lib.loadLibraries();
-      if (targetLibraryId == null) {
-        await lib.selectLibrary(newLib['id'] as String);
-        if (ctx.mounted) Navigator.pop(ctx);
-      }
+      await lib.selectLibrary(newLib['id'] as String);
+      if (ctx.mounted) Navigator.pop(ctx);
     }
   } else if (choice == 'files') {
     final result = await FilePicker.platform.pickFiles(
@@ -127,10 +152,8 @@ Future<void> _pickAndAddLocalContent(
           libraryId: targetLibraryId,
         );
         await lib.loadLibraries();
-        if (targetLibraryId == null) {
-          await lib.selectLibrary(newLib['id'] as String);
-          if (ctx.mounted) Navigator.pop(ctx);
-        }
+        await lib.selectLibrary(newLib['id'] as String);
+        if (ctx.mounted) Navigator.pop(ctx);
       }
     }
   }
@@ -351,23 +374,34 @@ Future<void> showLibraryPickerSheet(
                             .toList();
                         final isExpanded = expandedLibraries.contains(id);
 
+                        final customIcon = library['icon'] as String?;
+                        final hasCustomIcon = customIcon != null &&
+                            customIcon.isNotEmpty &&
+                            customIcon != 'audiobookshelf' &&
+                            customIcon != 'database';
                         final libTile = ListTile(
                           leading: Icon(
                             isPodcast
                                 ? Icons.podcasts_rounded
-                                : isLocal
-                                    ? Icons.phone_android_rounded
-                                    : isGDrive
-                                        ? Icons.add_to_drive_rounded
-                                        : isMega
-                                            ? Icons.cloud_outlined
-                                            : isOneDrive
-                                                ? Icons.cloud_queue_rounded
-                                                : library['bookDock'] == true
-                                                    ? Icons.move_to_inbox_rounded
-                                                    : mediaType == 'podcast'
-                                                        ? Icons.podcasts_rounded
-                                                        : Icons.auto_stories_rounded,
+                                : hasCustomIcon
+                                    ? libraryIconData(
+                                        customIcon,
+                                        isPodcast: mediaType == 'podcast',
+                                      )
+                                    : isLocal
+                                        ? Icons.phone_android_rounded
+                                        : isGDrive
+                                            ? Icons.add_to_drive_rounded
+                                            : isMega
+                                                ? Icons.cloud_outlined
+                                                : isOneDrive
+                                                    ? Icons.cloud_queue_rounded
+                                                    : library['bookDock'] == true
+                                                        ? Icons.move_to_inbox_rounded
+                                                        : libraryIconData(
+                                                            customIcon,
+                                                            isPodcast: mediaType == 'podcast',
+                                                          ),
                             color: isSelected
                                 ? cs.primary
                                 : isGDrive && !isPodcast && !isLocal
