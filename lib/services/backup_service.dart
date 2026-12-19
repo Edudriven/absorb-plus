@@ -4,6 +4,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../utils/episode_key.dart';
 import '../widgets/nav_hold_options.dart'
     show navHoldTabs, navHoldPrefKey, navHoldMenuPrefKey;
+import '../widgets/offline_status_icon.dart';
 import 'audio_player_service.dart';
 import 'reader_font_service.dart';
 import 'scoped_prefs.dart';
@@ -274,6 +275,8 @@ class BackupService {
 
     // Offline mode (global)
     final offlineMode = prefs.getBool('manual_offline_mode') ?? false;
+    final showConnectionToggleInTopbar =
+        prefs.getBool('show_connection_toggle_in_topbar') ?? false;
 
     // Notes for current account (scoped)
     final notes = <String, String>{};
@@ -525,6 +528,7 @@ class BackupService {
       'bookSpeeds': bookSpeeds,
       if (bookSleepRewinds.isNotEmpty) 'bookSleepRewinds': bookSleepRewinds,
       'offlineMode': offlineMode,
+      'showConnectionToggleInTopbar': showConnectionToggleInTopbar,
       'notes': notes,
       'savedEbooks': savedEbooks,
       'rollingDownloadSeries': rollingDownloadSeries,
@@ -894,6 +898,11 @@ class BackupService {
     // Offline mode (global)
     if (data['offlineMode'] != null) {
       await prefs.setBool('manual_offline_mode', data['offlineMode'] as bool);
+    }
+    if (data['showConnectionToggleInTopbar'] is bool) {
+      await OfflineStatusIcon.setShowInTopbar(
+        data['showConnectionToggleInTopbar'] as bool,
+      );
     }
 
     // Notes (scoped)

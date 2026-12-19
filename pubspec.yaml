@@ -1,7 +1,7 @@
 name: absorb
 description: "Absorb+ — A modern audiobook, ebook, and podcast player supporting Audiobookshelf, BookOrbit, and Direct Cloud (Google Drive, MEGA, OneDrive)."
 publish_to: 'none'
-version: 2.17.0+1315
+version: 2.18.0+1388
 
 environment:
   sdk: '>=3.10.0 <4.0.0'
@@ -56,6 +56,7 @@ dependencies:
   archive: ^4.0.9
   html: ^0.15.4
   xml: ^6.5.0
+  image: ^4.8.0
 
   # CarPlay - vendored copy of 1.2.11 with a patched image loader (downsampled +
   # cached list thumbnails) so large browse lists don't run CarPlay out of memory.
@@ -176,6 +177,7 @@ flutter:
     - assets/icon/
     - assets/audio/
     - CHANGELOG.md
+    - CHANGESUMMARY.md
     - assets/fonts/NotoSansDevanagari-Regular.ttf
     - assets/fonts/NotoSerifDevanagari-Regular.ttf
     - assets/foliate/

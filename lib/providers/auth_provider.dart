@@ -25,6 +25,7 @@ import '../services/onedrive/onedrive_sync_service.dart';
 import '../services/firebase_sync_service.dart';
 import '../services/podcast_feed_service.dart';
 import '../services/signed_out_playback.dart';
+import '../services/torrent_service.dart';
 import '../services/user_account_service.dart';
 import '../services/home_widget_service.dart';
 import '../services/wear_auth_service.dart';
@@ -793,6 +794,7 @@ class AuthProvider extends ChangeNotifier {
   /// already have the user.
   Future<void> _ensureUserInfo() async {
     if (_userJson != null || _ensuringUserInfo) return;
+    if (_backend.isDirectCloud) return;
     if (!isAuthenticated || _accessToken == null || activeServerUrl == null)
       return;
     _ensuringUserInfo = true;
@@ -1194,6 +1196,7 @@ class AuthProvider extends ChangeNotifier {
           .ensureHydrated()
           .timeout(const Duration(seconds: 8), onTimeout: () {});
       unawaited(PodcastFeedService.instance.mergeFromFirebaseCloud(force: true));
+      unawaited(TorrentService.instance.mergeWishlistFromCloud(force: true));
       _accessToken = accessToken;
       _refreshToken = null;
       _isLegacyToken = false;

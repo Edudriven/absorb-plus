@@ -31,3 +31,16 @@
 
 # home_widget
 -keep class es.antonborri.home_widget.** { *; }
+
+# libtorrent4j — keep all JNI-bound classes and SWIG-generated wrappers.
+# The .so libraries reference these by exact name via JNI_OnLoad; stripping
+# them causes UnsatisfiedLinkError at runtime.
+-keep class org.libtorrent4j.** { *; }
+-keep class org.libtorrent4j.swig.** { *; }
+-dontwarn org.libtorrent4j.**
+
+# TorrentForegroundService + TorrentBridge are referenced by name from
+# AndroidManifest.xml and by reflection through the Flutter engine's binder.
+-keep class com.aksgon.myabsorb.TorrentForegroundService { *; }
+-keep class com.aksgon.myabsorb.TorrentForegroundService$LocalBinder { *; }
+-keep class com.aksgon.myabsorb.TorrentBridge { *; }

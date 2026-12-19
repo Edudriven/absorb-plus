@@ -22,6 +22,7 @@ The following is stored locally on your device only:
 - Downloaded audiobook, ebook, and podcast episode files for offline use
 - Cached cover images, book metadata, and author portraits
 - Listening progress, reading progress, bookmarks, notes, and listening stats
+- Recent internet search queries (up to 10 entries, stored locally and clearable anytime)
 - Locally exported `.absorb` backup files (if you use the backup feature)
 
 ---
@@ -72,6 +73,10 @@ If you initiate casting, Absorb+ communicates with **Google Cast devices on your
 ### Podcast feeds
 
 If you subscribe to podcasts, Absorb+ fetches RSS feeds directly from the podcast publisher's server. No account information is involved.
+
+### Peer-to-Peer / Torrent Downloads
+
+If you use the optional internet search or torrent download feature, Absorb+ connects directly from your device to the configured search source, public BitTorrent trackers, DHT nodes, and peers. As with any BitTorrent client, your device's IP address is visible to connected peers and trackers during active downloads. No traffic or search history is sent to any developer-operated server.
 
 ---
 

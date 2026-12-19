@@ -470,22 +470,48 @@ mixin _StateMixin on ChangeNotifier {
     }
 
     final dl = DownloadService().getInfo(itemId);
-    if (dl.localCoverPath != null) {
+    if (dl.localCoverPath != null && File(dl.localCoverPath!).existsSync()) {
       return dl.localCoverPath;
     }
     final kept = DownloadService().keptEbook(itemId);
-    if (kept?.localCoverPath != null) return kept!.localCoverPath;
+    if (kept?.localCoverPath != null &&
+        File(kept!.localCoverPath!).existsSync()) {
+      return kept.localCoverPath;
+    }
+
+    // Podcast shows and episodes resolve to the locally cached, resized RSS
+    // artwork whenever it exists, so covers survive offline and skip the
+    // network even when the download has no local cover file.
+    final cachedPodcastCover =
+        PodcastFeedService.instance.getCachedCoverPath(apiItemId);
+    if (cachedPodcastCover != null && File(cachedPodcastCover).existsSync()) {
+      return cachedPodcastCover;
+    }
 
     if (dl.status == DownloadStatus.none) {
       final match = DownloadService()
           .downloadedItems
           .where((d) =>
-              d.itemId.startsWith('$itemId-') && d.localCoverPath != null)
+              d.itemId.startsWith('$itemId-') &&
+              d.localCoverPath != null &&
+              File(d.localCoverPath!).existsSync())
           .firstOrNull;
       if (match?.localCoverPath != null) {
         return match!.localCoverPath;
       }
+      final anyShowDl = DownloadService()
+          .downloadedItems
+          .where((d) =>
+              d.itemId.startsWith('$itemId-') &&
+              (d.coverUrl?.isNotEmpty ?? false))
+          .firstOrNull;
+      if (anyShowDl?.coverUrl != null) {
+        return anyShowDl!.coverUrl;
+      }
     }
+
+    final feedCover = PodcastFeedService.instance.findShow(apiItemId)?.coverUrl;
+    if (feedCover != null && feedCover.isNotEmpty) return feedCover;
 
     if (_api != null) return _api!.getCoverUrl(apiItemId, width: width);
     return dl.coverUrl;

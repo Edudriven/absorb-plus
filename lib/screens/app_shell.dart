@@ -117,8 +117,11 @@ class AppShell extends StatefulWidget {
   }
 
   /// Navigate to the Library tab without needing a context.
-  static void goToLibraryGlobal() {
-    _AppShellState._instance?._switchToLibrary();
+  static Future<void> goToLibraryGlobal() async {
+    final state = _AppShellState._instance;
+    if (state != null) {
+      await state._switchToLibraryAfterPaneReset();
+    }
   }
 
   /// Track when expanded card is opened/closed externally (e.g. chevron tap).
@@ -402,8 +405,6 @@ class _AppShellState extends State<AppShell>
 
   void _switchToAbsorbing() => unawaited(_switchToAbsorbingAfterPaneReset());
 
-  void _switchToLibrary() => unawaited(_switchToLibraryAfterPaneReset());
-
   Future<void> _switchToLibraryAfterPaneReset() async {
     if (!await _preparePaneForNavigation()) return;
     final nav = rootNavigatorKey.currentState;
@@ -411,6 +412,7 @@ class _AppShellState extends State<AppShell>
       nav.popUntil((r) => r.isFirst);
     }
     _navigateToPrepared(1);
+    await WidgetsBinding.instance.endOfFrame;
   }
 
   Future<void> _switchToAbsorbingAfterPaneReset() async {

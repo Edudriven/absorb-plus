@@ -12,6 +12,7 @@ import '../providers/auth_provider.dart';
 import '../providers/library_provider.dart';
 import '../services/audio_player_service.dart';
 import '../services/download_service.dart';
+import '../services/storage_stats_service.dart';
 import '../services/android_auto_service.dart';
 import '../services/siri_service.dart';
 import '../services/episode_notification_service.dart';
@@ -231,9 +232,13 @@ class SettingsScreenState extends State<SettingsScreen> {
           : 'GitHub';
 
   String _versionLine(AppLocalizations l) {
+    final plusIdx = _appVersion.indexOf('+');
+    final displayVersion = plusIdx != -1
+        ? '${_appVersion.substring(0, plusIdx)} (build ${_appVersion.substring(plusIdx + 1)})'
+        : _appVersion;
     final base = AppPlatform.isIOS
-        ? l.appVersionFormat(_appVersion)
-        : '$_flavorLabel - $_appVersion';
+        ? l.appVersionFormat(displayVersion)
+        : '$_flavorLabel - $displayVersion';
     final beta = betaNumberFor(_appVersion);
     return beta == null ? base : '$base (${l.betaLabel(beta)})';
   }
@@ -513,9 +518,8 @@ class SettingsScreenState extends State<SettingsScreen> {
   bool _serverUpdateCheckRunning = false;
   String _downloadLocationLabel = 'App Internal Storage (Default)';
   bool _canPickDownloadLocation = false;
-  int _totalDownloadSizeBytes = 0;
-  int _deviceTotalBytes = 0;
-  int _deviceAvailableBytes = 0;
+  AppStorageBreakdown? _storageBreakdown;
+  int _reclaimableBytes = 0;
   AutoSleepSettings _autoSleepSettings = const AutoSleepSettings();
   String _appVersion = '';
   // The section whose page is open, for the desktop sidebar's highlight.
@@ -679,6 +683,22 @@ class SettingsScreenState extends State<SettingsScreen> {
     }
     await PlayerSettings.setQueueModePlaylist(id);
     if (!mounted) return;
+    final libProv = context.read<LibraryProvider>();
+    unawaited(Future.wait([
+      StorageStatsService.compute(
+        activeLibraryId: libProv.selectedLibraryId,
+        libraries: libProv.libraries,
+      ),
+      StorageStatsService.findCleanupCandidates(libProvider: libProv),
+    ]).then((res) {
+      if (!mounted) return;
+      final bd = res[0] as AppStorageBreakdown;
+      final candidates = res[1] as List<CleanupCandidate>;
+      setState(() {
+        _storageBreakdown = bd;
+        _reclaimableBytes = candidates.fold<int>(0, (s, c) => s + c.sizeBytes);
+      });
+    }));
     setState(() {
       _bookQueueMode = 'playlist';
       _podcastQueueMode = 'playlist';
@@ -695,6 +715,22 @@ class SettingsScreenState extends State<SettingsScreen> {
       await PlayerSettings.setPodcastQueueMode(mode);
     }
     if (!mounted) return;
+    final libProv = context.read<LibraryProvider>();
+    unawaited(Future.wait([
+      StorageStatsService.compute(
+        activeLibraryId: libProv.selectedLibraryId,
+        libraries: libProv.libraries,
+      ),
+      StorageStatsService.findCleanupCandidates(libProvider: libProv),
+    ]).then((res) {
+      if (!mounted) return;
+      final bd = res[0] as AppStorageBreakdown;
+      final candidates = res[1] as List<CleanupCandidate>;
+      setState(() {
+        _storageBreakdown = bd;
+        _reclaimableBytes = candidates.fold<int>(0, (s, c) => s + c.sizeBytes);
+      });
+    }));
     setState(() {
       _bookQueueMode = mode;
       if (wasPlaylist) _podcastQueueMode = mode;
@@ -712,6 +748,22 @@ class SettingsScreenState extends State<SettingsScreen> {
       await PlayerSettings.setBookQueueMode(mode);
     }
     if (!mounted) return;
+    final libProv = context.read<LibraryProvider>();
+    unawaited(Future.wait([
+      StorageStatsService.compute(
+        activeLibraryId: libProv.selectedLibraryId,
+        libraries: libProv.libraries,
+      ),
+      StorageStatsService.findCleanupCandidates(libProvider: libProv),
+    ]).then((res) {
+      if (!mounted) return;
+      final bd = res[0] as AppStorageBreakdown;
+      final candidates = res[1] as List<CleanupCandidate>;
+      setState(() {
+        _storageBreakdown = bd;
+        _reclaimableBytes = candidates.fold<int>(0, (s, c) => s + c.sizeBytes);
+      });
+    }));
     setState(() {
       _podcastQueueMode = mode;
       if (wasPlaylist) _bookQueueMode = mode;
@@ -725,6 +777,22 @@ class SettingsScreenState extends State<SettingsScreen> {
     await PlayerSettings.setBookQueueMode(mode);
     await PlayerSettings.setPodcastQueueMode(mode);
     if (!mounted) return;
+    final libProv = context.read<LibraryProvider>();
+    unawaited(Future.wait([
+      StorageStatsService.compute(
+        activeLibraryId: libProv.selectedLibraryId,
+        libraries: libProv.libraries,
+      ),
+      StorageStatsService.findCleanupCandidates(libProvider: libProv),
+    ]).then((res) {
+      if (!mounted) return;
+      final bd = res[0] as AppStorageBreakdown;
+      final candidates = res[1] as List<CleanupCandidate>;
+      setState(() {
+        _storageBreakdown = bd;
+        _reclaimableBytes = candidates.fold<int>(0, (s, c) => s + c.sizeBytes);
+      });
+    }));
     setState(() {
       _bookQueueMode = mode;
       _podcastQueueMode = mode;
@@ -1400,8 +1468,7 @@ class SettingsScreenState extends State<SettingsScreen> {
     final theme = results[22] as String;
     final snappyTrans = results[23] as bool;
     final dlLabel = results[24] as String;
-    final dlSize = results[25] as int;
-    final deviceStorage = results[26] as Map<String, int>?;
+    // results[25] & results[26] unused (now computed via StorageStatsService)
     final autoSleep = results[27] as AutoSleepSettings;
     final appVersion = results[28] as String;
     final cacheSizeMb = results[29] as int;
@@ -1515,11 +1582,6 @@ class SettingsScreenState extends State<SettingsScreen> {
       _useColorEverywhere = useColorEverywhere;
       _trueCoverColors = trueCoverColors;
       _downloadLocationLabel = dlLabel;
-      _totalDownloadSizeBytes = dlSize;
-      if (deviceStorage != null) {
-        _deviceTotalBytes = deviceStorage['totalBytes']!;
-        _deviceAvailableBytes = deviceStorage['availableBytes']!;
-      }
       _autoSleepSettings = autoSleep;
       _appVersion = appVersion;
       _streamingCacheSizeMb = cacheSizeMb;
@@ -4476,25 +4538,36 @@ class SettingsScreenState extends State<SettingsScreen> {
             trailing: const Icon(Icons.chevron_right),
             onTap: () => _pickDownloadLocation(context, cs, tt),
           ),
-          if (_totalDownloadSizeBytes > 0 || _deviceTotalBytes > 0) ...[
+          if (_storageBreakdown != null)
             ListTile(
               leading: Icon(Icons.data_usage_rounded, color: cs.onSurfaceVariant),
               title: Text(l.storageUsed),
-              subtitle: Text(
-                [
-                  if (_totalDownloadSizeBytes > 0) l.storageUsedByDownloads(_formatBytes(_totalDownloadSizeBytes)),
-                  if (_deviceTotalBytes > 0) l.storageFreeOfTotal(_formatBytes(_deviceAvailableBytes), _formatBytes(_deviceTotalBytes)),
-                ].join('\n'),
-                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-              isThreeLine: _totalDownloadSizeBytes > 0 && _deviceTotalBytes > 0,
+              subtitle: Padding(
+                padding: const EdgeInsets.only(top: 8, bottom: 4),
+                child: SegmentedStorageBar(
+                  breakdown: _storageBreakdown!,
+                  reclaimableBytes: _reclaimableBytes,
+                  onFreeUpSpace: () => StorageStatsService.showFreeUpSpaceDialog(
+                    context,
+                    libProvider: context.read<LibraryProvider>(),
+                    onCleaned: _loadSettings,
+                  ),
+                ),
+              ),
             ),
-          ],
           SettingsTile(
             icon: Icons.storage_rounded,
             title: l.manageDownloads,
             trailing: const Icon(Icons.chevron_right),
             onTap: () => Navigator.push(context,
               MaterialPageRoute(builder: (_) => const DownloadsScreen())),
+          ),
+          SettingsTile(
+            icon: Icons.tune_rounded,
+            title: 'Torrent Settings',
+            subtitle: 'Infinite peer search, search source',
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => showTorrentSettingsDialog(context),
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -5500,13 +5573,6 @@ class SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  static String _formatBytes(int bytes) {
-    if (bytes < 1024) return '$bytes B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    if (bytes < 1024 * 1024 * 1024) return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
-  }
-
   Future<void> _pickDownloadLocation(BuildContext context, ColorScheme cs, TextTheme tt) async {
     final l = AppLocalizations.of(context)!;
     final dl = DownloadService();
@@ -5779,6 +5845,22 @@ class SettingsScreenState extends State<SettingsScreen> {
     final on = await SettingsSyncService().getEnabled();
     final at = await SettingsSyncService().getLastSyncTime();
     if (!mounted) return;
+    final libProv = context.read<LibraryProvider>();
+    unawaited(Future.wait([
+      StorageStatsService.compute(
+        activeLibraryId: libProv.selectedLibraryId,
+        libraries: libProv.libraries,
+      ),
+      StorageStatsService.findCleanupCandidates(libProvider: libProv),
+    ]).then((res) {
+      if (!mounted) return;
+      final bd = res[0] as AppStorageBreakdown;
+      final candidates = res[1] as List<CleanupCandidate>;
+      setState(() {
+        _storageBreakdown = bd;
+        _reclaimableBytes = candidates.fold<int>(0, (s, c) => s + c.sizeBytes);
+      });
+    }));
     setState(() {
       _syncOn = on;
       _syncLastAt = at;

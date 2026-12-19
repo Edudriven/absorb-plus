@@ -455,9 +455,11 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
               fit: BoxFit.cover,
               errorBuilder: (_, __, ___) => placeholder,
             )
-          : CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, 
+          : CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet,
               imageUrl: url,
               httpHeaders: lib.mediaHeaders,
+              memCacheWidth: 600,
+              maxWidthDiskCache: 800,
               width: 48,
               height: 48,
               fit: BoxFit.cover,
@@ -469,6 +471,9 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
   bool _matchesFilter(LibraryProvider lib, Map<String, dynamic> ep) {
     final showId = _showIdOf(ep);
     final epId = ep['id'] as String? ?? '';
+    final downloaded = !AppPlatform.lacksPhonePlugins &&
+        DownloadService().isDownloaded('$showId-$epId');
+    if (lib.isOffline && !downloaded) return false;
     final progress = lib.getEpisodeProgress(showId, epId);
     final finished =
         lib.getEpisodeProgressData(showId, epId)?['isFinished'] == true;
@@ -476,8 +481,7 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
       _filter,
       progress: progress,
       finished: finished,
-      downloaded: !AppPlatform.lacksPhonePlugins &&
-          DownloadService().isDownloaded('$showId-$epId'),
+      downloaded: downloaded,
       subscribed: lib.isPodcastSubscribed(showId),
     );
   }

@@ -154,6 +154,16 @@ dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
     testImplementation("junit:junit:4.13.2")
 
+    // libtorrent4j — Java bindings + Android native ABI libs.
+    // Pinned to 2.0.6-26: 2.1.0-35/2.1.0-39 hit Scudo invalid-chunk-state
+    // aborts in EVP_MD_CTX_free on Android 16 (libtorrent-work thread).
+    // The core jar contains the SWIG bridge; the ABI artifacts ship the
+    // platform .so files for arm64-v8a, armeabi-v7a, and x86_64.
+    implementation("org.libtorrent4j:libtorrent4j:2.0.6-26")
+    implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.0.6-26")
+    implementation("org.libtorrent4j:libtorrent4j-android-arm:2.0.6-26")
+    implementation("org.libtorrent4j:libtorrent4j-android-x86_64:2.0.6-26")
+
     // SAF document moves for custom download folders (MainActivity.moveBookToSaf).
     implementation("androidx.documentfile:documentfile:1.0.1")
 

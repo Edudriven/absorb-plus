@@ -18,6 +18,7 @@ import '../services/book_dock.dart';
 import '../services/bookorbit_email.dart';
 import '../services/bookorbit_mapper.dart';
 import '../services/direct_cloud_features.dart';
+import '../services/local_library_service.dart';
 import 'absorb_placement.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:cached_network_image_platform_interface/cached_network_image_platform_interface.dart'
@@ -247,7 +248,7 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
   bool _isUpdatingProgressDate = false;
   bool _speedAdjustedTime = true;
   double _savedSpeed = 1.0;
-  bool _chaptersExpanded = false;
+  int _chaptersPage = 0;
   // Ebook synthesized from the offline reader cache, for downloads whose
   // persisted metadata predates the trimmed-libraryItem fix. Read-only
   // surfaces fall back to it; Save/Send still need the server's file entry.
@@ -375,6 +376,14 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
           ),
         ),
       );
+
+  @override
+  void didUpdateWidget(_BookDetailSheetContent old) {
+    super.didUpdateWidget(old);
+    if (old.itemId != widget.itemId) {
+      _chaptersPage = 0;
+    }
+  }
 
   @override void initState() {
     super.initState();
@@ -1377,25 +1386,8 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
           Expanded(child: _webDownloadButton(context, cs, l, auth)),
           const SizedBox(width: 8),
         ],
-        if (_item?['isLocal'] == true || (_item?['libraryId'] as String?)?.startsWith('local_lib_') == true) ...[
-          Expanded(
-            child: Container(
-              height: 36,
-              decoration: BoxDecoration(
-                color: cs.primary.withValues(alpha: 0.1),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: cs.primary.withValues(alpha: 0.2)),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Icons.phone_android_rounded, size: 16, color: cs.primary),
-                  const SizedBox(width: 6),
-                  Text('On Device', style: TextStyle(color: cs.primary, fontSize: 12, fontWeight: FontWeight.w600)),
-                ],
-              ),
-            ),
-          ),
+        if (isLocalBook) ...[
+          Expanded(child: _onDeviceBadge(cs)),
           const SizedBox(width: 8),
         ] else if (!isEbookOnly && !AppPlatform.lacksPhonePlugins) ...[
           Expanded(child: DownloadWideButton(
@@ -1648,15 +1640,36 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
                   ),
                 ),
               ],
-              // Cap initial render to 25 rows for books with many chapters.
-              // The "Show all" button expands to the full list on demand.
-              if (chapters.length > 30 && !_chaptersExpanded) ...[
-                for (var i = done; i < done + 25 && i < chapters.length; i++)
-                  _chapterRow(context, cs, tt, accent, auth, chapters, i, pos, isActive, title, authorName, duration),
-                TextButton(
-                  onPressed: () => setState(() => _chaptersExpanded = true),
-                  child: Text('Show all ${chapters.length} chapters'),
-                ),
+              // Paginate remaining chapters 10 at a time.
+              if (chapters.length - done > 10) ...[
+                () {
+                  final start = (done + _chaptersPage * 10).clamp(done, chapters.length);
+                  final end = (start + 10).clamp(start, chapters.length);
+                  final pageLabel = '${start - done + 1}-${end - done} of ${chapters.length - done}';
+                  return Column(children: [
+                    for (var i = start; i < end; i++)
+                      _chapterRow(context, cs, tt, accent, auth, chapters, i, pos, isActive, title, authorName, duration),
+                    const SizedBox(height: 4),
+                    Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                      TextButton(
+                        onPressed: _chaptersPage > 0
+                            ? () => setState(() => _chaptersPage--)
+                            : null,
+                        child: const Text('Previous 10'),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        child: Text(pageLabel),
+                      ),
+                      TextButton(
+                        onPressed: end < chapters.length
+                            ? () => setState(() => _chaptersPage++)
+                            : null,
+                        child: const Text('Next 10'),
+                      ),
+                    ]),
+                  ]);
+                }(),
               ] else
                 for (var i = done; i < chapters.length; i++)
                   _chapterRow(context, cs, tt, accent, auth, chapters, i, pos, isActive, title, authorName, duration),
@@ -2044,6 +2057,32 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
   // the same actions as the detail sheet's "more" menu rendered as pills.
   // Actions run on this (live) sheet context just like the detail sheet, so we
   // never pop-then-touch a defunct context; navigation actions dismiss us.
+  Widget _onDeviceBadge(ColorScheme cs) {
+    return Container(
+      height: 36,
+      decoration: BoxDecoration(
+        color: cs.primary.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: cs.primary.withValues(alpha: 0.2)),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(Icons.phone_android_rounded, size: 16, color: cs.primary),
+          const SizedBox(width: 6),
+          Text(
+            'On Device',
+            style: TextStyle(
+              color: cs.primary,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildQuickContent(BuildContext context, ColorScheme cs, TextTheme tt, AppLocalizations l) {
     final accent =
         (PlayerSettings.einkMode ? null : _coverScheme?.primary) ?? cs.primary;
@@ -2083,6 +2122,10 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
     }
     final continueSeriesId = lib.continueSeriesShelfMatch(bookSeriesIds);
 
+    final isLocalQuickBook = _item?['isLocal'] == true ||
+        (_item?['libraryId'] as String?)?.startsWith('local_lib_') == true ||
+        widget.itemId.startsWith('local_');
+
     return ListView(
       controller: widget.scrollController,
       padding: EdgeInsets.fromLTRB(20, 8, 20, 24 + MediaQuery.of(context).viewPadding.bottom),
@@ -2110,7 +2153,10 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
         else if (!isEbookOnly)
           Row(children: [
             Expanded(child: _quickAbsorbButton(context, cs, tt, auth, accent, onAccent, title, authorName, duration, chapters, isFinished, progress)),
-            if (!AppPlatform.lacksPhonePlugins) ...[
+            if (isLocalQuickBook) ...[
+              const SizedBox(width: 10),
+              Expanded(child: _onDeviceBadge(cs)),
+            ] else if (!AppPlatform.lacksPhonePlugins) ...[
               const SizedBox(width: 10),
               Expanded(child: DownloadWideButton(
                 itemId: widget.itemId,
@@ -2258,15 +2304,32 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
           add(Icons.refresh_rounded, 'Rescan', () => _rescanBook(context, auth, lib));
         }
         if (auth.canDelete && !lib.isOffline) {
-          final isDirectCloud = lib.backend.isDirectCloud || auth.backend.isDirectCloud;
-          add(
-            isDirectCloud ? Icons.remove_circle_outline_rounded : Icons.delete_outline_rounded,
-            isDirectCloud ? l.remove : l.deleteFromServerAction,
-            () => isDirectCloud
-                ? _removeGDriveBook(context, auth, lib, title)
-                : _deleteFromServer(context, auth, lib, title),
-            tint: cs.error,
-          );
+          final isLocal = LocalLibraryService.isLocalItem(widget.itemId);
+          final isDirectCloud =
+              !isLocal && (lib.backend.isDirectCloud || auth.backend.isDirectCloud);
+          if (isLocal) {
+            final isTorrent =
+                LocalLibraryService.instance.isTorrentBookSync(widget.itemId, _item);
+            add(
+              isTorrent
+                  ? Icons.delete_outline_rounded
+                  : Icons.remove_circle_outline_rounded,
+              isTorrent ? l.delete : l.remove,
+              () => _removeGDriveBook(context, auth, lib, title),
+              tint: cs.error,
+            );
+          } else {
+            add(
+              isDirectCloud
+                  ? Icons.remove_circle_outline_rounded
+                  : Icons.delete_outline_rounded,
+              isDirectCloud ? l.remove : l.deleteFromServerAction,
+              () => isDirectCloud
+                  ? _removeGDriveBook(context, auth, lib, title)
+                  : _deleteFromServer(context, auth, lib, title),
+              tint: cs.error,
+            );
+          }
         }
         if (includeOpenDetails) {
           add(Icons.open_in_full_rounded, l.bookDetailsLabel, () {
@@ -4199,36 +4262,71 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
   Future<void> _removeGDriveBook(BuildContext context, AuthProvider auth,
       LibraryProvider lib, String title) async {
     final l = AppLocalizations.of(context)!;
-    final isLocalBook = _item?['isLocal'] == true ||
+    final isLocalBook = LocalLibraryService.isLocalItem(widget.itemId) ||
+        _item?['isLocal'] == true ||
         (_item?['libraryId'] as String?)?.startsWith('local_lib_') == true;
     final isMega = auth.backend.isMega || lib.backend.isMega;
     final cloudName = isMega ? 'MEGA' : 'Google Drive';
+    final isTorrentBook = isLocalBook
+        ? await LocalLibraryService.instance.isTorrentBook(widget.itemId)
+        : false;
+    if (!context.mounted) return;
 
+    bool deleteLocalFiles = isTorrentBook;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) {
         final cs = Theme.of(ctx).colorScheme;
-        return AlertDialog(
-          title: Text(l.remove),
-          content: Text(
-            isLocalBook
-                ? 'Remove "$title" from library?\n\nYour audio files on device storage will remain untouched.'
-                : 'Remove "$title" from library?\n\nYour files in $cloudName will not be modified.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: Text(l.cancel),
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
+            icon: isTorrentBook
+                ? Icon(Icons.delete_outline_rounded, color: cs.error)
+                : null,
+            title: Text(isTorrentBook ? 'Delete Permanently' : l.remove),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  isLocalBook
+                      ? (isTorrentBook
+                          ? 'Delete "$title"?\n\nIt will be removed from your library and its files will be permanently deleted from your device.'
+                          : 'Remove "$title" from library?')
+                      : 'Remove "$title" from library?\n\nYour files in $cloudName will not be modified.',
+                ),
+                if (isLocalBook && !isTorrentBook) ...[
+                  const SizedBox(height: 12),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: deleteLocalFiles,
+                    onChanged: (v) =>
+                        setDialogState(() => deleteLocalFiles = v ?? false),
+                    title: const Text(
+                      'Also delete files from device',
+                      style: TextStyle(fontSize: 13),
+                    ),
+                  ),
+                ],
+              ],
             ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              style: FilledButton.styleFrom(
-                backgroundColor: cs.error,
-                foregroundColor: cs.onError,
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(l.cancel),
               ),
-              child: Text(l.remove),
-            ),
-          ],
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                style: FilledButton.styleFrom(
+                  backgroundColor: cs.error,
+                  foregroundColor: cs.onError,
+                ),
+                child: Text(isTorrentBook
+                    ? 'Delete Permanently'
+                    : (isLocalBook ? (deleteLocalFiles ? 'Delete Permanently' : l.remove) : l.remove)),
+              ),
+            ],
+          ),
         );
       },
     );
@@ -4246,15 +4344,19 @@ class _BookDetailSheetContentState extends State<_BookDetailSheetContent> {
 
     final api = auth.apiService;
     if (api != null) {
-      await api.deleteLibraryItem(widget.itemId);
+      await api.deleteLibraryItem(widget.itemId, hard: deleteLocalFiles);
     }
 
     await lib.removeBookLocally(widget.itemId);
     if (navigator.canPop()) navigator.pop();
     showNavigatorOverlayToast(
       rootNavigator,
-      'Removed "$title"',
-      icon: Icons.remove_circle_outline_rounded,
+      isLocalBook && deleteLocalFiles
+          ? 'Deleted "$title"'
+          : 'Removed "$title"',
+      icon: isLocalBook && deleteLocalFiles
+          ? Icons.delete_outline_rounded
+          : Icons.remove_circle_outline_rounded,
     );
   }
 

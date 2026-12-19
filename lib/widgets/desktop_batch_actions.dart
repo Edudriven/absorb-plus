@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'expressive.dart';
 import 'package:provider/provider.dart';
@@ -361,6 +363,9 @@ class DesktopBatchActions {
       }
       if (!isDirectCloud) {
         await lib.refresh();
+      } else if (lib.isPodcastLibrary) {
+        lib.bumpContentVersion();
+        unawaited(lib.loadLibraries());
       }
       if (!context.mounted) return true;
       showOverlayToast(

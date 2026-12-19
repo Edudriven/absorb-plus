@@ -85,6 +85,12 @@ List<Map<String, dynamic>> buildAbsorbingList(
   // merge them in. Started ones already appear via the absorbingBookIds path.
   if (lib.isOffline) {
     final seenKeys = items.map(absorbingKeyOf).toSet();
+    final seenPodcastShowIds = <String>{
+      for (final item in items)
+        if (item['recentEpisode'] != null &&
+            (item['id'] as String? ?? '').isNotEmpty)
+          item['id'] as String,
+    };
     for (final section in lib.personalizedSections) {
       if ((section['id'] as String?) != 'downloaded-books') continue;
       for (final e in (section['entities'] as List<dynamic>? ?? [])) {
@@ -95,9 +101,11 @@ List<Map<String, dynamic>> buildAbsorbingList(
         final epId = re?['id'] as String?;
         final key = epId != null ? '$itemId-$epId' : itemId;
         if (seenKeys.contains(key)) continue;
+        if (epId != null && seenPodcastShowIds.contains(itemId)) continue;
         if (removes.contains(key)) continue;
         items.add(e);
         seenKeys.add(key);
+        if (epId != null) seenPodcastShowIds.add(itemId);
       }
     }
   }

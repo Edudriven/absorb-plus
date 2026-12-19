@@ -22,17 +22,47 @@ class WhatsNewPrompt {
   static Future<void> setEnabled(bool on) async =>
       (await SharedPreferences.getInstance()).setBool(_enabledKey, on);
 
-  /// Loads CHANGELOG.md from app bundle and shows it in a bottom sheet.
-  static Future<void> showChangelogSheet(BuildContext context) async {
-    final String changelog;
-    try {
-      changelog = await rootBundle.loadString('CHANGELOG.md');
-    } catch (_) {
-      return;
+  /// Splits [changelog] into the latest version section and all older
+  /// version sections (everything starting from the second `## v...` heading).
+  static (String latest, String older) _splitLatestAndOlder(String changelog) {
+    final matches = RegExp(r'^## v', multiLine: true).allMatches(changelog).toList();
+    if (matches.length <= 1) return (changelog, '');
+    final secondStart = matches[1].start;
+    return (
+      changelog.substring(0, secondStart).trimRight(),
+      changelog.substring(secondStart).trimLeft(),
+    );
+  }
+
+  /// Loads CHANGESUMMARY.md (for startup) or CHANGELOG.md (for full view)
+  /// from app bundle and shows it in a bottom sheet.
+  static Future<void> showChangelogSheet(
+    BuildContext context, {
+    bool summaryOnly = false,
+  }) async {
+    String changelog;
+    if (summaryOnly) {
+      try {
+        changelog = await rootBundle.loadString('CHANGESUMMARY.md');
+      } catch (_) {
+        try {
+          changelog = await rootBundle.loadString('CHANGELOG.md');
+        } catch (_) {
+          return;
+        }
+      }
+    } else {
+      try {
+        changelog = await rootBundle.loadString('CHANGELOG.md');
+      } catch (_) {
+        return;
+      }
     }
     if (!context.mounted) return;
+    final (latestSection, olderSections) = _splitLatestAndOlder(changelog);
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
+    var showOlder = false;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -40,50 +70,71 @@ class WhatsNewPrompt {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
-      builder: (ctx) => DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: 0.75,
-        minChildSize: 0.4,
-        maxChildSize: 0.95,
-        builder: (_, scrollController) => Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(24, 16, 24, 8),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      "What's New & Fixes",
-                      style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) => DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.75,
+          minChildSize: 0.4,
+          maxChildSize: 0.95,
+          builder: (_, scrollController) => Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(24, 16, 24, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        "What's New & Fixes",
+                        style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+                      ),
                     ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.close_rounded),
-                    onPressed: () => Navigator.pop(ctx),
-                  ),
-                ],
-              ),
-            ),
-            const Divider(height: 1),
-            Expanded(
-              child: SingleChildScrollView(
-                controller: scrollController,
-                padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
-                child: MarkdownBody(
-                  data: changelog,
-                  styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(ctx)),
-                  onTapLink: (_, href, __) async {
-                    if (href != null) {
-                      final uri = Uri.tryParse(href);
-                      if (uri != null) {
-                        await launchUrl(uri, mode: LaunchMode.externalApplication);
-                      }
-                    }
-                  },
+                    IconButton(
+                      icon: const Icon(Icons.close_rounded),
+                      onPressed: () => Navigator.pop(ctx),
+                    ),
+                  ],
                 ),
               ),
-            ),
-          ],
+              const Divider(height: 1),
+              Expanded(
+                child: SingleChildScrollView(
+                  controller: scrollController,
+                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      MarkdownBody(
+                        data: showOlder && olderSections.isNotEmpty
+                            ? '$latestSection\n\n$olderSections'
+                            : latestSection,
+                        styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(ctx)),
+                        onTapLink: (_, href, __) async {
+                          if (href != null) {
+                            final uri = Uri.tryParse(href);
+                            if (uri != null) {
+                              await launchUrl(uri, mode: LaunchMode.externalApplication);
+                            }
+                          }
+                        },
+                      ),
+                      if (olderSections.isNotEmpty) ...[
+                        const SizedBox(height: 16),
+                        Center(
+                          child: OutlinedButton.icon(
+                            onPressed: () => setSheetState(() => showOlder = !showOlder),
+                            icon: Icon(showOlder
+                                ? Icons.expand_less_rounded
+                                : Icons.expand_more_rounded),
+                            label: Text(showOlder ? 'Hide previous versions' : 'More'),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -107,7 +158,7 @@ class WhatsNewPrompt {
     await Future.delayed(const Duration(milliseconds: 1200));
     if (!context.mounted) return;
 
-    // Show the in-app changelog sheet instead of opening a browser.
-    await showChangelogSheet(context);
+    // Show the crisp change summary sheet on startup instead of opening a browser.
+    await showChangelogSheet(context, summaryOnly: true);
   }
 }

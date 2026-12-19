@@ -420,9 +420,13 @@ class LibraryProvider extends ChangeNotifier
       return;
     }
 
-    _isLoading = true;
-    _errorMessage = null;
-    notifyListeners();
+    if (_libraries.isEmpty) {
+      _isLoading = true;
+      _errorMessage = null;
+      notifyListeners();
+    } else {
+      _errorMessage = null;
+    }
 
     try {
       final fetched = await _api!.getLibraries();
@@ -632,6 +636,9 @@ class LibraryProvider extends ChangeNotifier
     }
     if (_api != null) {
       await ProgressSyncService().flushPendingSync(api: _api!);
+    }
+    if (LocalLibraryService.isLocalLibrary(_selectedLibraryId)) {
+      await LocalLibraryService.instance.scanLocalLibrary(_selectedLibraryId!);
     }
     final pendingSyncs =
         (await ScopedPrefs.getStringList('pending_syncs')).toSet();

@@ -11,6 +11,7 @@ import '../providers/library_provider.dart';
 import '../services/audio_player_service.dart';
 import '../services/chromecast_service.dart';
 import '../services/download_service.dart';
+import '../services/podcast_feed_service.dart';
 import '../services/queue_download_policy.dart';
 import '../services/scoped_prefs.dart';
 import '../widgets/absorb_page_header.dart';
@@ -1901,15 +1902,66 @@ class _AbsorbingQueuePanelState extends State<_AbsorbingQueuePanel> {
     final showId = _currentPodcastShowId;
     if (showId == null) return;
     // The absorbing cache only holds per-episode synthetic entries, so fetch
-    // the show fresh to get the full episode list.
-    final item = await widget.lib.fetchLibraryItem(showId);
+    // the show fresh to get the full episode list. When offline (or if fetch
+    // returns null), fall back to PodcastFeedService / downloaded episodes.
+    Map<String, dynamic>? item;
+    if (!widget.lib.isOffline) {
+      item = await widget.lib.fetchLibraryItem(showId);
+    }
     if (!mounted ||
         generation != _modeContentGeneration ||
         _queueMode != 'auto_next' ||
-        item == null ||
         _currentPodcastShowId != showId) {
       return;
     }
+
+    if (item == null) {
+      final dlService = DownloadService();
+      await PodcastFeedService.instance.loadSubscribedShows();
+      final feedShow = PodcastFeedService.instance.findShow(showId);
+      if (feedShow != null) {
+        final full = feedShow.toAbsItem(PodcastFeedService.podcastLibraryId);
+        final fullMedia = Map<String, dynamic>.from(
+            full['media'] as Map<String, dynamic>? ?? const {});
+        final allEps = (fullMedia['episodes'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .toList();
+        final filteredEps = widget.lib.isOffline
+            ? allEps
+                .where((e) => dlService.isDownloaded('$showId-${e['id']}'))
+                .toList()
+            : allEps;
+        fullMedia['episodes'] = filteredEps;
+        full['media'] = fullMedia;
+        item = full;
+      } else {
+        final dlEps = dlService.downloadedItems
+            .where((d) => d.itemId.startsWith('$showId-') && d.itemId.length > 37)
+            .map((d) => <String, dynamic>{
+                  'id': d.itemId.substring(37),
+                  'title': d.title ?? 'Episode',
+                })
+            .toList();
+        if (dlEps.isNotEmpty) {
+          item = {
+            'id': showId,
+            'mediaType': 'podcast',
+            'media': {
+              'metadata': {
+                'title': dlService.downloadedItems
+                        .where((d) => d.itemId.startsWith('$showId-'))
+                        .firstOrNull
+                        ?.author ??
+                    'Podcast',
+              },
+              'episodes': dlEps,
+            },
+          };
+        }
+      }
+    }
+
+    if (item == null || !mounted) return;
     final media = item['media'] as Map<String, dynamic>? ?? const {};
     final eps = (media['episodes'] as List<dynamic>? ?? const [])
         .whereType<Map<String, dynamic>>()
@@ -2577,7 +2629,13 @@ class _AbsorbingQueuePanelState extends State<_AbsorbingQueuePanel> {
     if (eps == null) {
       return const Center(child: AdaptiveSpinner(strokeWidth: 2));
     }
-    if (eps.isEmpty) {
+    final showId = _currentPodcastShowId;
+    final rawEps = widget.lib.isOffline && showId != null
+        ? eps
+            .where((e) => DownloadService().isDownloaded('$showId-${e['id']}'))
+            .toList()
+        : eps;
+    if (rawEps.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
@@ -2588,9 +2646,8 @@ class _AbsorbingQueuePanelState extends State<_AbsorbingQueuePanel> {
         ),
       );
     }
-    final showId = _currentPodcastShowId;
     final newestFirst = _podcastAdvanceDir == 'newest_first';
-    final sorted = [...eps]
+    final sorted = [...rawEps]
       ..sort((a, b) {
         final at = (a['publishedAt'] as num?)?.toInt() ?? 0;
         final bt = (b['publishedAt'] as num?)?.toInt() ?? 0;

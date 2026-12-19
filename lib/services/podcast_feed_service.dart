@@ -1,8 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:image/image.dart' as img;
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xml/xml.dart';
 import '../models/podcast_models.dart';
@@ -25,6 +29,10 @@ class PodcastFeedService {
   final List<PodcastFeedShow> _shows = [];
   bool _loaded = false;
   String? _lastFirebaseSyncedEmail;
+
+  /// Show id -> locally cached, resized cover file path.
+  final Map<String, String> _cachedCoverPaths = {};
+  final Set<String> _coverFetchesInFlight = {};
 
   List<PodcastFeedShow> get shows => List.unmodifiable(_shows);
   bool get hasSubscriptions => _shows.isNotEmpty;
@@ -82,7 +90,29 @@ class PodcastFeedService {
     await _migrateAndRepairShows();
     await _cleanLegacyPrefs();
 
+    await _syncCoverCacheWithShows();
+
     return _shows;
+  }
+
+  /// Reconciles the on-disk cover cache with the current subscription list:
+  /// records paths for files that already exist and kicks off a background
+  /// download for any show whose cover is not cached yet.
+  Future<void> _syncCoverCacheWithShows() async {
+    try {
+      final coversDir = await _coversDirectory();
+      for (final show in _shows) {
+        if (show.id.isEmpty) continue;
+        final file = File('${coversDir.path}/${show.id}.jpg');
+        if (await file.exists() && await file.length() > 0) {
+          _cachedCoverPaths[show.id] = file.path;
+        } else {
+          unawaited(cacheShowCover(show.id, show.coverUrl));
+        }
+      }
+    } catch (e) {
+      debugPrint('[PodcastFeed] Cover cache sync error: $e');
+    }
   }
 
   /// Merges podcast subscriptions from Firebase Firestore for the active user
@@ -112,6 +142,7 @@ class PodcastFeedService {
     if (anyAdded) {
       await _saveLocally();
       _loaded = true;
+      await _syncCoverCacheWithShows();
       onPodcastsUpdated?.call();
     }
   }
@@ -312,15 +343,21 @@ class PodcastFeedService {
     _shows.removeWhere((s) => s.id == show.id || s.feedUrl == show.feedUrl);
     _shows.insert(0, show);
     await _saveLocally();
+    unawaited(cacheShowCover(show.id, show.coverUrl));
     unawaited(_syncToCloud(show));
     onPodcastsUpdated?.call();
   }
 
   /// Unsubscribe from a podcast show.
   Future<void> unsubscribe(String showId) async {
+    final removedFeedUrl = _shows
+        .where((s) => s.id == showId)
+        .map((s) => s.feedUrl)
+        .firstOrNull;
     _shows.removeWhere((s) => s.id == showId);
     await _saveLocally();
-    unawaited(_deleteFromCloud(showId));
+    await _deleteCachedCover(showId);
+    await _deleteFromCloud(showId, feedUrl: removedFeedUrl);
     onPodcastsUpdated?.call();
   }
 
@@ -367,6 +404,7 @@ class PodcastFeedService {
         );
         if (refreshed != null) {
           _shows[i] = refreshed.copyWith(subscribedAt: show.subscribedAt);
+          unawaited(cacheShowCover(refreshed.id, refreshed.coverUrl));
         }
       } catch (_) {}
     }
@@ -401,6 +439,92 @@ class PodcastFeedService {
     final start = page * limit;
     if (start >= allRows.length) return const [];
     return allRows.sublist(start, (start + limit).clamp(0, allRows.length));
+  }
+
+  // ─── Local Cover Cache ─────────────────────────────────────────────
+
+  /// Returns the locally cached, resized cover path for [showId], if any.
+  /// Synchronous by design so cover widgets can resolve instantly.
+  String? getCachedCoverPath(String showId) => _cachedCoverPaths[showId];
+
+  Future<Directory> _coversDirectory() async {
+    final base = await getApplicationSupportDirectory();
+    final dir = Directory('${base.path}/podcast_covers');
+    if (!await dir.exists()) await dir.create(recursive: true);
+    return dir;
+  }
+
+  /// Downloads [coverUrl] once, decodes it off the UI isolate, resizes it to
+  /// at most 500px on its longest side, and stores it as a JPEG next to the
+  /// app support directory. Existing files are reused without refetching.
+  /// Never throws: failures simply leave the show without a cached cover.
+  Future<String?> cacheShowCover(String showId, String coverUrl) async {
+    try {
+      if (showId.isEmpty) return null;
+      final existing = _cachedCoverPaths[showId];
+      if (existing != null) return existing;
+
+      final dir = await _coversDirectory();
+      final file = File('${dir.path}/$showId.jpg');
+      if (await file.exists() && await file.length() > 0) {
+        _cachedCoverPaths[showId] = file.path;
+        return file.path;
+      }
+
+      final url = coverUrl.trim();
+      if (!url.startsWith('http://') && !url.startsWith('https://')) return null;
+      if (!_coverFetchesInFlight.add(showId)) return null;
+      try {
+        final res = await http
+            .get(
+              Uri.parse(url),
+              headers: {'User-Agent': 'MyAbsorb/1.0 (Android; Mobile; Podcast)'},
+            )
+            .timeout(const Duration(seconds: 15));
+        if (res.statusCode != 200 || res.bodyBytes.isEmpty) return null;
+
+        // Decode + resize off the UI isolate so huge source artwork never
+        // janks the interface.
+        final jpgBytes = await Isolate.run(() {
+          final src = img.decodeImage(res.bodyBytes);
+          if (src == null) return null;
+          var out = src;
+          if (src.width > 500 || src.height > 500) {
+            final scale = 500 / (src.width > src.height ? src.width : src.height);
+            out = img.copyResize(
+              src,
+              width: (src.width * scale).round().clamp(1, 500),
+              height: (src.height * scale).round().clamp(1, 500),
+            );
+          }
+          return img.encodeJpg(out, quality: 85);
+        });
+        if (jpgBytes == null || jpgBytes.isEmpty) return null;
+
+        // Atomic publish: write to a temp sibling, then swap it into place.
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsBytes(jpgBytes, flush: true);
+        if (await file.exists()) await file.delete();
+        await tmp.rename(file.path);
+        _cachedCoverPaths[showId] = file.path;
+        return file.path;
+      } finally {
+        _coverFetchesInFlight.remove(showId);
+      }
+    } catch (e) {
+      debugPrint('[PodcastFeed] Cover cache error for $showId: $e');
+      return null;
+    }
+  }
+
+  /// Removes the cached cover file (unsubscribe cleanup).
+  Future<void> _deleteCachedCover(String showId) async {
+    _cachedCoverPaths.remove(showId);
+    try {
+      final dir = await _coversDirectory();
+      final file = File('${dir.path}/$showId.jpg');
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
   }
 
   // ─── Persistence & Cloud Sync ──────────────────────────────────────
@@ -467,18 +591,27 @@ class PodcastFeedService {
     }
   }
 
-  Future<void> _deleteFromCloud(String showId) async {
+  Future<void> _deleteFromCloud(String showId, {String? feedUrl}) async {
     final sync = FirebaseSyncService.instance;
     final uid = sync.currentUid;
     if (sync.isReady && uid != null) {
-      try {
-        await sync.firestore
-            ?.collection('users')
-            .doc(uid)
-            .collection('podcasts')
-            .doc(sync.sanitizeDocId(showId))
-            .delete();
-      } catch (_) {}
+      final col = sync.firestore
+          ?.collection('users')
+          .doc(uid)
+          .collection('podcasts');
+      if (col != null) {
+        try {
+          await col.doc(sync.sanitizeDocId(showId)).delete();
+        } catch (_) {}
+        if (feedUrl != null && feedUrl.isNotEmpty) {
+          try {
+            final snap = await col.where('feedUrl', isEqualTo: feedUrl).get();
+            for (final doc in snap.docs) {
+              await doc.reference.delete();
+            }
+          } catch (_) {}
+        }
+      }
     }
 
     if (MegaClient.instance.isLoggedIn) {
@@ -553,6 +686,7 @@ class PodcastFeedService {
           }
         }
         _loaded = true;
+        await _syncCoverCacheWithShows();
       }
 
       final progressMap = data['progress'] as Map<String, dynamic>?;

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:async';
 import 'tints.dart';
 import 'expressive.dart';
 import 'package:flutter/material.dart';
@@ -142,15 +143,20 @@ class _GridBookTileState extends State<GridBookTile> {
           }
         }
       },
-      // Long-press a book cover for the quick-actions sheet (podcasts skipped).
-      // Selection mode owns the gesture instead, so a long-press can't fire a
-      // sheet over a grid the user is ticking through.
+      // Long-press a book cover for the quick-actions sheet.
+      // Podcast tiles open the podcast actions sheet; books open the
+      // quick-actions sheet. Selection mode owns the gesture in both cases.
       onLongPress:
           (!widget.selectionMode &&
               gesturePolicy.allowsLongPressShortcuts &&
-              itemId.isNotEmpty &&
-              !lib.isPodcastLibrary)
-          ? () => showQuickActionsSheet(context, itemId, initialItem: widget.item)
+              itemId.isNotEmpty)
+          ? () {
+              if (lib.isPodcastLibrary) {
+                unawaited(showPodcastActionsSheet(context, widget.item));
+              } else {
+                showQuickActionsSheet(context, itemId, initialItem: widget.item);
+              }
+            }
           : null,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

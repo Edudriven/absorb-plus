@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../providers/auth_provider.dart';
 import '../providers/library_provider.dart';
 import '../services/api_service.dart';
@@ -20,6 +21,7 @@ import '../services/ebook_cache.dart';
 import '../services/gdrive_api_service.dart';
 import '../services/local_library_service.dart';
 import '../services/metadata_override_service.dart';
+import '../services/podcast_feed_service.dart';
 import '../widgets/tints.dart';
 import '../widgets/absorb_page_header.dart';
 import '../widgets/library_picker_sheet.dart';
@@ -63,6 +65,10 @@ import '../l10n/app_localizations.dart';
 import 'smart_scope_editor_screen.dart';
 import '../widgets/new_list_flow.dart';
 import '../widgets/cover_glow.dart';
+import 'downloads_screen.dart';
+import '../services/torrent_service.dart';
+import '../services/audiobookbay_service.dart';
+import '../widgets/torrent_preview_sheet.dart' show showTorrentPreviewFromAbb;
 
 /// Responsive grid column count based on available width and the cover size
 /// setting; scales up on tablets/iPads.
@@ -524,7 +530,26 @@ class LibraryScreenState extends State<LibraryScreen>
   int _searchGen = 0;
   bool _searchInFlight = false;
   String? _pendingSearch;
-  bool get _isInSearchMode => _searchController.text.trim().isNotEmpty;
+  bool get _isInSearchMode =>
+      _abbSearchMode || _searchController.text.trim().isNotEmpty;
+
+  /// When true the search bar queries internet torrents instead of the local library.
+  bool _abbSearchMode = false;
+
+  // ── Internet search state ──
+  List<AbbSearchResult> _abbSearchResults = [];
+  bool _abbSearching = false;
+  String? _abbSearchError;
+  List<String> _abbSearchHistory = [];
+
+  // ── Internet search pagination ──
+  int _abbPage = 1;
+  bool _abbHasMore = true;
+  bool _abbLoadingMore = false;
+  final GlobalKey _downloadsBtnKey = GlobalKey();
+  final GlobalKey _internetSearchBtnKey = GlobalKey();
+  OverlayEntry? _internetSearchHintOverlay;
+  static const String _internetSearchHintKey = 'internet_search_hint_shown_v1';
 
   // ── Batch selection (books tab and authors tab) ──
   bool _selectionMode = false;
@@ -795,6 +820,7 @@ class LibraryScreenState extends State<LibraryScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _initTabController();
       _tryInitialLoad();
+      _maybeShowInternetSearchHint();
     });
     // Tell AppShell we're alive so its bottom-nav listener can attach now
     // rather than waiting on a postFrame retry that may never re-fire.
@@ -1017,6 +1043,13 @@ class LibraryScreenState extends State<LibraryScreen>
         // applies — let `_restoreSortFilter` set the new library's
         // saved filter freely.
         _filterOverriddenByUser = false;
+        // Internet/torrent search must not persist into podcast libraries.
+        if (lib.isPodcastLibrary) {
+          _abbSearchMode = false;
+          _abbSearchResults = [];
+          _abbSearchError = null;
+          _abbSearching = false;
+        }
       });
       _revealDriver.resetToShown();
       // Restore sort/filter for the new library type, then load
@@ -1026,13 +1059,7 @@ class LibraryScreenState extends State<LibraryScreen>
       _loadFilterData();
     } else if (contentChanged && lib.isPodcastLibrary) {
       _loadGeneration++;
-      setState(() {
-        _items.clear();
-        _page = 0;
-        _hasMore = true;
-        _isLoadingPage = false;
-      });
-      _loadPage();
+      _loadPage(inPlace: true);
     }
   }
 
@@ -1408,6 +1435,7 @@ class LibraryScreenState extends State<LibraryScreen>
     SocketService().removeItemRemovedListener(_onItemRemoved);
     _authorsRefreshDebounce?.cancel();
     _debounce?.cancel();
+    _dismissInternetSearchHint();
     _searchController.dispose();
     _focusNode.dispose();
     _revealDriver.dispose();
@@ -1558,12 +1586,9 @@ class LibraryScreenState extends State<LibraryScreen>
     final fetchAll = _sort == LibrarySort.random || useClientFilter;
 
     if (fetchAll) {
-      // Paginate through ALL items for client-side filters / random sort.
-      // Always clear _items first — whether this is a fresh load or an
-      // inPlace refresh — because fetchAll always rebuilds the full list.
-      // Without this, concurrent calls (e.g. a booksRevision bump mid-scan)
-      // each append the full result set, causing duplicates/triplicates.
-      if (mounted) setState(() => _items.clear());
+      // Paginate through ALL items into a staging list and swap _items
+      // atomically inside setState so in-place refreshes never flash empty.
+      final collected = <Map<String, dynamic>>[];
       const fetchLimit = 500;
       int fetchPage = 0;
       int total = 0;
@@ -1614,7 +1639,7 @@ class LibraryScreenState extends State<LibraryScreen>
               if (filterAudiobookAndEbook && !(hasAu && hasEb)) continue;
             }
             if (_hideEbookOnly && PlayerSettings.isEbookOnly(r)) continue;
-            _items.add(r);
+            collected.add(r);
           }
         }
         fetchPage++;
@@ -1622,6 +1647,9 @@ class LibraryScreenState extends State<LibraryScreen>
       }
       if (mounted && gen == _loadGeneration) {
         setState(() {
+          _items
+            ..clear()
+            ..addAll(collected);
           _totalItems = useClientFilter ? _items.length : total;
           if (_sort == LibrarySort.random) _items.shuffle(Random(_randomSeed));
           _hasMore = false;
@@ -1654,11 +1682,7 @@ class LibraryScreenState extends State<LibraryScreen>
         setState(() {
           _totalItems = total;
           if (inPlace) {
-            final existingIndices = <String, int>{};
-            for (int i = 0; i < _items.length; i++) {
-              final id = _items[i]['id'] as String?;
-              if (id != null) existingIndices[id] = i;
-            }
+            final nextItems = <Map<String, dynamic>>[];
             for (final rawR in results) {
               if (rawR is Map<String, dynamic>) {
                 final r = MetadataOverrideService().applyOverridesIfPresent(rawR);
@@ -1677,14 +1701,12 @@ class LibraryScreenState extends State<LibraryScreen>
                   );
                 }
                 if (_hideEbookOnly && PlayerSettings.isEbookOnly(r)) continue;
-
-                if (id != null && existingIndices.containsKey(id)) {
-                  _items[existingIndices[id]!] = r;
-                } else {
-                  _items.add(r);
-                }
+                nextItems.add(r);
               }
             }
+            _items
+              ..clear()
+              ..addAll(nextItems);
             _loadedCount = _items.length;
             _hasMore = total > _items.length;
             _isLoadingPage = false;
@@ -1762,27 +1784,140 @@ class LibraryScreenState extends State<LibraryScreen>
     }).toList();
 
     final items = <Map<String, dynamic>>[];
-    for (final dl in downloads) {
-      double duration = 0;
-      List<dynamic> chapters = [];
-      if (dl.sessionData != null) {
-        try {
-          final session = jsonDecode(dl.sessionData!) as Map<String, dynamic>;
-          duration = (session['duration'] as num?)?.toDouble() ?? 0;
-          chapters = session['chapters'] as List<dynamic>? ?? [];
-        } catch (_) {}
+    if (isPodcast) {
+      // Group downloaded episodes under their respective podcast show so
+      // offline podcast library mirrors the online show grid with full cover,
+      // description, and only the downloaded episodes inside.
+      final grouped = <String, List<DownloadInfo>>{};
+      for (final dl in downloads) {
+        final isCompound = dl.itemId.length > 36 && dl.itemId[36] == '-';
+        final showId = isCompound ? dl.itemId.substring(0, 36) : dl.itemId;
+        grouped.putIfAbsent(showId, () => []).add(dl);
       }
-      items.add({
-        'id': dl.itemId,
-        'media': {
-          'metadata': {
-            'title': dl.title ?? l.libraryScreenUnknownTitle,
-            'authorName': dl.author ?? '',
+      final showsById = {
+        for (final s in PodcastFeedService.instance.shows) s.id: s,
+      };
+      for (final entry in grouped.entries) {
+        final showId = entry.key;
+        final epsDls = entry.value;
+        final feedShow = showsById[showId];
+        final dlEpIds = <String>{};
+        final fallbackEpisodes = <Map<String, dynamic>>[];
+        Map<String, dynamic>? savedShowMeta;
+        String? savedCoverPath;
+
+        for (final dl in epsDls) {
+          final isCompound = dl.itemId.length > 36 && dl.itemId[36] == '-';
+          final epId = isCompound ? dl.itemId.substring(37) : dl.itemId;
+          dlEpIds.add(epId);
+          double duration = 0;
+          List<dynamic> chapters = [];
+          String? epTitle;
+          String? epSubtitle;
+          String? epDescription;
+          int? publishedAt;
+          if (dl.sessionData != null) {
+            try {
+              final session =
+                  jsonDecode(dl.sessionData!) as Map<String, dynamic>;
+              duration = (session['duration'] as num?)?.toDouble() ?? 0;
+              chapters = session['chapters'] as List<dynamic>? ?? [];
+              epTitle = session['episodeTitle'] as String? ??
+                  session['displayTitle'] as String?;
+              epSubtitle = session['episodeSubtitle'] as String?;
+              epDescription = session['episodeDescription'] as String?;
+              publishedAt = (session['publishedAt'] as num?)?.toInt();
+              final libItem =
+                  session['libraryItem'] as Map<String, dynamic>?;
+              if (libItem != null && savedShowMeta == null) {
+                final m = libItem['media'] as Map<String, dynamic>?;
+                savedShowMeta = m?['metadata'] as Map<String, dynamic>?;
+                savedCoverPath = m?['coverPath'] as String?;
+              }
+            } catch (_) {}
+          }
+          fallbackEpisodes.add({
+            'id': epId,
+            'title': epTitle ?? dl.title ?? l.libraryScreenUnknownTitle,
+            if (epSubtitle != null) 'subtitle': epSubtitle,
+            if (epDescription != null) 'description': epDescription,
+            if (publishedAt != null) 'publishedAt': publishedAt,
+            'duration': duration,
+            'chapters': chapters,
+            'audioFile': {'duration': duration},
+          });
+        }
+
+        if (feedShow != null) {
+          final showItem = feedShow
+              .toAbsItem(selectedId ?? PodcastFeedService.podcastLibraryId);
+          final media = Map<String, dynamic>.from(
+              showItem['media'] as Map<String, dynamic>? ?? {});
+          final allEps = (media['episodes'] as List<dynamic>? ?? const [])
+              .whereType<Map<String, dynamic>>()
+              .where((e) => dlEpIds.contains(e['id'] as String? ?? ''))
+              .toList();
+          final matchedIds =
+              allEps.map((e) => e['id'] as String? ?? '').toSet();
+          for (final fb in fallbackEpisodes) {
+            if (!matchedIds.contains(fb['id'])) allEps.add(fb);
+          }
+          media['episodes'] = allEps;
+          showItem['media'] = media;
+          items.add(showItem);
+        } else {
+          final firstDl = epsDls.first;
+          items.add({
+            'id': showId,
+            if (selectedId != null) 'libraryId': selectedId,
+            'mediaType': 'podcast',
+            'media': {
+              'metadata': {
+                'title': savedShowMeta?['title'] as String? ??
+                    firstDl.author ??
+                    firstDl.title ??
+                    l.libraryScreenUnknownTitle,
+                'author': savedShowMeta?['author'] as String? ??
+                    firstDl.author ??
+                    '',
+                'authorName': savedShowMeta?['authorName'] as String? ??
+                    firstDl.author ??
+                    '',
+                if (savedShowMeta?['description'] != null)
+                  'description': savedShowMeta!['description'],
+                if (savedShowMeta?['feedUrl'] != null)
+                  'feedUrl': savedShowMeta!['feedUrl'],
+              },
+              if (savedCoverPath != null) 'coverPath': savedCoverPath,
+              'episodes': fallbackEpisodes,
+            },
+          });
+        }
+      }
+    } else {
+      for (final dl in downloads) {
+        double duration = 0;
+        List<dynamic> chapters = [];
+        if (dl.sessionData != null) {
+          try {
+            final session =
+                jsonDecode(dl.sessionData!) as Map<String, dynamic>;
+            duration = (session['duration'] as num?)?.toDouble() ?? 0;
+            chapters = session['chapters'] as List<dynamic>? ?? [];
+          } catch (_) {}
+        }
+        items.add({
+          'id': dl.itemId,
+          'media': {
+            'metadata': {
+              'title': dl.title ?? l.libraryScreenUnknownTitle,
+              'authorName': dl.author ?? '',
+            },
+            'duration': duration,
+            'chapters': chapters,
           },
-          'duration': duration,
-          'chapters': chapters,
-        },
-      });
+        });
+      }
     }
 
     // Sort alphabetically by title for a clean offline view
@@ -2620,6 +2755,30 @@ class LibraryScreenState extends State<LibraryScreen>
         _searchEpisodeResults = [];
         _hasSearched = false;
         _isSearching = false;
+        _abbSearchResults = [];
+        _abbSearching = false;
+        _abbSearchError = null;
+        _abbPage = 1;
+        _abbHasMore = true;
+        _abbLoadingMore = false;
+      });
+      return;
+    }
+    if (_abbSearchMode) {
+      final trimmed = query.trim();
+      if (trimmed.length < 3) {
+        setState(() {
+          _abbSearchResults = [];
+          _abbSearching = false;
+          _abbSearchError = null;
+          _abbPage = 1;
+          _abbHasMore = true;
+          _abbLoadingMore = false;
+        });
+        return;
+      }
+      _debounce = Timer(const Duration(milliseconds: 600), () {
+        _performAbbSearch(trimmed);
       });
       return;
     }
@@ -2757,6 +2916,212 @@ class LibraryScreenState extends State<LibraryScreen>
         }
         setState(() => _searchBookResults = books);
       }
+    }
+  }
+
+  Future<void> _loadAbbHistory() async {
+    final hist = await AudiobookBayService.getSearchHistory();
+    if (mounted) setState(() => _abbSearchHistory = hist);
+  }
+
+  void _dismissInternetSearchHint() {
+    _internetSearchHintOverlay?.remove();
+    _internetSearchHintOverlay = null;
+  }
+
+  Future<void> _maybeShowInternetSearchHint() async {
+    await Future.delayed(const Duration(milliseconds: 900));
+    if (!mounted) return;
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool(_internetSearchHintKey) == true) return;
+    if (!mounted) return;
+
+    final box =
+        _internetSearchBtnKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final overlay = Overlay.of(context, rootOverlay: false);
+    await prefs.setBool(_internetSearchHintKey, true);
+    if (!mounted) return;
+
+    final pos = box.localToGlobal(Offset.zero);
+    final size = box.size;
+    final center = Offset(pos.dx + size.width / 2, pos.dy + size.height / 2);
+    final radius = (max(size.width, size.height) / 2) + 6.0;
+    final screenW = MediaQuery.sizeOf(context).width;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+
+    _internetSearchHintOverlay = OverlayEntry(
+      builder: (ctx) {
+        final right =
+            (screenW - (pos.dx + size.width)).clamp(12.0, screenW - 260.0);
+        return Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _dismissInternetSearchHint,
+                child: CustomPaint(
+                  painter: _SpotlightBackdropPainter(
+                    holeCenter: center,
+                    holeRadius: radius,
+                    ringColor: cs.primary,
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              left: pos.dx,
+              top: pos.dy,
+              width: size.width,
+              height: size.height,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  _dismissInternetSearchHint();
+                  setState(() => _abbSearchMode = true);
+                  _loadAbbHistory();
+                },
+                child: const SizedBox.expand(),
+              ),
+            ),
+            Positioned(
+              top: center.dy + radius + 10,
+              right: right,
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: _dismissInternetSearchHint,
+                  child: Container(
+                    constraints: const BoxConstraints(maxWidth: 260),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 12),
+                    decoration: BoxDecoration(
+                      color: cs.inverseSurface,
+                      borderRadius: BorderRadius.circular(14),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.3),
+                          blurRadius: 12,
+                          offset: const Offset(0, 4),
+                        ),
+                      ],
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.cloud_download_rounded,
+                            size: 18, color: cs.onInverseSurface),
+                        const SizedBox(width: 10),
+                        Flexible(
+                          child: Text(
+                            'Tap this highlighted icon to search the internet & download audiobooks',
+                            style: tt.bodySmall?.copyWith(
+                              color: cs.onInverseSurface,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          'Got it',
+                          style: tt.labelSmall?.copyWith(
+                            color: cs.inversePrimary,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+    overlay.insert(_internetSearchHintOverlay!);
+    Future.delayed(const Duration(seconds: 9), () {
+      if (mounted) _dismissInternetSearchHint();
+    });
+  }
+
+  void _playFlyToDownloadsAnimation({String? coverUrl}) {
+    final overlay = Overlay.of(context);
+    final box =
+        _downloadsBtnKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null) return;
+    final targetOffset =
+        box.localToGlobal(Offset(box.size.width / 2, box.size.height / 2));
+    final screen = MediaQuery.of(context).size;
+    final startOffset = Offset(screen.width / 2, screen.height * 0.65);
+
+    late OverlayEntry entry;
+    entry = OverlayEntry(
+      builder: (ctx) => _FlyToDownloadsOverlay(
+        start: startOffset,
+        end: targetOffset,
+        coverUrl: coverUrl,
+        onDone: () => entry.remove(),
+      ),
+    );
+    overlay.insert(entry);
+  }
+
+  Future<void> _performAbbSearch(String query) async {
+    if (!mounted) return;
+    setState(() {
+      _abbSearching = true;
+      _abbSearchError = null;
+      _abbSearchResults = [];
+      _abbPage = 1;
+      _abbHasMore = true;
+      _abbLoadingMore = false;
+    });
+    AudiobookBayService.addSearchHistory(query).then((updated) {
+      if (mounted) setState(() => _abbSearchHistory = updated);
+    });
+    try {
+      final svc = AudiobookBayService();
+      final results = await svc.search(query);
+      if (!mounted) return;
+      setState(() {
+        _abbSearchResults = results;
+        _abbSearching = false;
+        _abbHasMore = results.isNotEmpty;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _abbSearchError = AudiobookBayService.friendlyError(e);
+        _abbSearching = false;
+      });
+    }
+  }
+
+  Future<void> _loadMoreAbbSearch() async {
+    if (_abbLoadingMore || !_abbHasMore) return;
+    final query = _searchController.text.trim();
+    if (query.isEmpty) return;
+    final nextPage = _abbPage + 1;
+    setState(() => _abbLoadingMore = true);
+    try {
+      final svc = AudiobookBayService();
+      final nextResults = await svc.search(query, page: nextPage);
+      if (!mounted) return;
+      final existingLinks = _abbSearchResults.map((r) => r.link).toSet();
+      final deduped =
+          nextResults.where((r) => !existingLinks.contains(r.link)).toList();
+      setState(() {
+        _abbSearchResults = [..._abbSearchResults, ...deduped];
+        _abbPage = nextPage;
+        _abbHasMore = nextResults.isNotEmpty;
+        _abbLoadingMore = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _abbLoadingMore = false);
     }
   }
 
@@ -3311,7 +3676,7 @@ class LibraryScreenState extends State<LibraryScreen>
                           : _podcastView == 1
                           ? PodcastEpisodeFeed(
                               key: ValueKey(
-                                'epfeed-${libWatch.selectedLibraryId}-${libWatch.contentVersion}',
+                                'epfeed-${libWatch.selectedLibraryId}',
                               ),
                               libraryId: libWatch.selectedLibraryId ?? '',
                               headerSliver: _buildHeaderSliver(
@@ -3593,6 +3958,66 @@ class LibraryScreenState extends State<LibraryScreen>
                               ),
                             ),
                           ),
+                        // ── Downloads/Torrents icon button ──
+                        ListenableBuilder(
+                          listenable: TorrentService.instance,
+                          builder: (_, __) {
+                            final activeTorrents = TorrentService
+                                .instance.activeEntries.length;
+                            return Stack(
+                              clipBehavior: Clip.none,
+                              children: [
+                                Tooltip(
+                                  message: activeTorrents > 0
+                                      ? 'Downloads ($activeTorrents active torrent${activeTorrents == 1 ? '' : 's'})'
+                                      : 'Downloads',
+                                  child: IconButton(
+                                    key: useSharedFocus
+                                        ? _downloadsBtnKey
+                                        : null,
+                                    icon: const Icon(
+                                        Icons.download_rounded),
+                                    onPressed: () {
+                                      Navigator.push(
+                                        context,
+                                        MaterialPageRoute(
+                                          builder: (_) => DownloadsScreen(
+                                            initialTab:
+                                                activeTorrents > 0 ? 1 : 0,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                                if (activeTorrents > 0)
+                                  Positioned(
+                                    top: 4,
+                                    right: 4,
+                                    child: IgnorePointer(
+                                      child: Container(
+                                        padding: const EdgeInsets.all(3),
+                                        decoration: BoxDecoration(
+                                          color: cs.error,
+                                          shape: BoxShape.circle,
+                                        ),
+                                        child: Text(
+                                          activeTorrents > 9
+                                              ? '9+'
+                                              : '$activeTorrents',
+                                          style: TextStyle(
+                                            color: cs.onError,
+                                            fontSize: 9,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            );
+                          },
+                        ),
                         // Holds the row at the select button's height on
                         // tabs without it, so the search bar doesn't jump.
                         if (!canSelectItems) const SizedBox(height: 48),
@@ -3633,21 +4058,63 @@ class LibraryScreenState extends State<LibraryScreen>
                       // bug that left tap-to-focus dead until you switched
                       // libraries to force a state reset).
                       focusNode: useSharedFocus ? _focusNode : null,
-                      hintText: lib.isPodcastLibrary
-                          ? l.librarySearchShowsHint
-                          : l.librarySearchBooksHint,
+                      hintText: _abbSearchMode
+                          ? 'Search internet…'
+                          : (lib.isPodcastLibrary
+                              ? l.librarySearchShowsHint
+                              : l.librarySearchBooksHint),
                       leading: const Padding(
                         padding: EdgeInsets.only(left: 8),
                         child: Icon(Icons.search_rounded),
                       ),
                       trailing: [
-                        if (_searchController.text.isNotEmpty)
+                        // ── Internet search mode toggle ──
+                        if (!lib.isPodcastLibrary)
+                        Tooltip(
+                          message: _abbSearchMode
+                              ? 'Switch to Library search'
+                              : 'Search internet',
+                          child: IconButton(
+                            key: useSharedFocus ? _internetSearchBtnKey : null,
+                            icon: Icon(
+                              Icons.cloud_download_rounded,
+                              color: _abbSearchMode
+                                  ? cs.primary
+                                  : cs.onSurfaceVariant,
+                            ),
+                            onPressed: () {
+                              _dismissInternetSearchHint();
+                              setState(
+                                  () => _abbSearchMode = !_abbSearchMode);
+                              if (_abbSearchMode) {
+                                _loadAbbHistory();
+                              }
+                              // Re-run search in new mode if already typing.
+                              final q =
+                                  _searchController.text.trim();
+                              if (q.isNotEmpty) _onSearchChanged(q);
+                            },
+                          ),
+                        ),
+                        if (_searchController.text.isNotEmpty || _abbSearchMode)
                           IconButton(
+                            tooltip: _searchController.text.isNotEmpty
+                                ? 'Clear'
+                                : 'Close internet search',
                             icon: const Icon(Icons.clear_rounded),
                             onPressed: () {
-                              _searchController.clear();
-                              _onSearchChanged('');
-                              _focusNode.unfocus();
+                              if (_searchController.text.isNotEmpty) {
+                                _searchController.clear();
+                                _onSearchChanged('');
+                                if (!_abbSearchMode) _focusNode.unfocus();
+                              } else {
+                                setState(() {
+                                  _abbSearchMode = false;
+                                  _abbSearchResults = [];
+                                  _abbSearchError = null;
+                                });
+                                _focusNode.unfocus();
+                              }
                             },
                           ),
                       ],
@@ -5153,6 +5620,257 @@ class LibraryScreenState extends State<LibraryScreen>
     Widget headerSliver,
   ) {
     final injector = headerSliver;
+
+    // ── Internet search mode ─────────────────────────────────────────────────
+    if (_abbSearchMode) {
+      final currentQuery = _searchController.text.trim();
+      if (currentQuery.isEmpty && !_abbSearching) {
+        return CustomScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            injector,
+            if (_abbSearchHistory.isEmpty)
+              SliverFillRemaining(
+                hasScrollBody: false,
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.travel_explore_rounded,
+                          size: 48,
+                          color: cs.onSurfaceVariant.withValues(alpha: 0.5)),
+                      const SizedBox(height: 12),
+                      Text(
+                        'Type a book or author to search the internet',
+                        style: tt.bodyMedium
+                            ?.copyWith(color: cs.onSurfaceVariant),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+                sliver: SliverList(
+                  delegate: SliverChildListDelegate([
+                    Row(
+                      children: [
+                        Text(
+                          'Recent searches',
+                          style: tt.titleSmall?.copyWith(
+                            color: cs.onSurfaceVariant,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const Spacer(),
+                        TextButton(
+                          onPressed: () async {
+                            await AudiobookBayService.clearSearchHistory();
+                            if (mounted) {
+                              setState(() => _abbSearchHistory = []);
+                            }
+                          },
+                          child: const Text('Clear all'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    for (final q in _abbSearchHistory)
+                      ListTile(
+                        dense: true,
+                        contentPadding:
+                            const EdgeInsets.symmetric(horizontal: 4),
+                        leading: Icon(Icons.history_rounded,
+                            size: 20, color: cs.onSurfaceVariant),
+                        title: Text(q,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        trailing: IconButton(
+                          icon: Icon(Icons.close_rounded,
+                              size: 18, color: cs.onSurfaceVariant),
+                          tooltip: 'Remove',
+                          onPressed: () async {
+                            final updated = await AudiobookBayService
+                                .removeSearchHistoryItem(q);
+                            if (mounted) {
+                              setState(() => _abbSearchHistory = updated);
+                            }
+                          },
+                        ),
+                        onTap: () {
+                          _searchController.text = q;
+                          _onSearchChanged(q);
+                        },
+                      ),
+                  ]),
+                ),
+              ),
+          ],
+        );
+      }
+      if (_abbSearching) {
+        return CustomScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            injector,
+            const SliverFillRemaining(
+              hasScrollBody: false,
+              child: Center(child: AdaptiveSpinner()),
+            ),
+          ],
+        );
+      }
+      if (_abbSearchError != null) {
+        return CustomScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            injector,
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Text(_abbSearchError!,
+                      style: tt.bodyMedium?.copyWith(color: cs.error),
+                      textAlign: TextAlign.center),
+                ),
+              ),
+            ),
+          ],
+        );
+      }
+      if (_abbSearchResults.isEmpty) {
+        return CustomScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            injector,
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.search_off_rounded,
+                        size: 48, color: cs.onSurfaceVariant),
+                    const SizedBox(height: 12),
+                    Text(
+                      'No internet results',
+                      style: tt.bodyLarge
+                          ?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+      }
+      return CustomScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          injector,
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+            sliver: SliverList.builder(
+              itemCount: _abbSearchResults.length + (_abbHasMore ? 1 : 0),
+              itemBuilder: (_, i) {
+                // Trailing pagination row
+                if (i == _abbSearchResults.length) {
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: Center(
+                      child: _abbLoadingMore
+                          ? const AdaptiveSpinner()
+                          : OutlinedButton(
+                              onPressed: _loadMoreAbbSearch,
+                              child: const Text('Load more results'),
+                            ),
+                    ),
+                  );
+                }
+                final r = _abbSearchResults[i];
+                return ListenableBuilder(
+                  listenable: TorrentService.instance,
+                  builder: (context, _) {
+                    final wished = TorrentService.instance.isWishlisted(
+                      detailsLink: r.link,
+                    );
+                    return ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 4, vertical: 4),
+                      leading: r.coverUrl != null
+                          ? ClipRRect(
+                              borderRadius: BorderRadius.circular(6),
+                              child: SizedBox(
+                                width: 48,
+                                height: 48,
+                                child: CachedNetworkImage(
+                                  imageUrl: r.coverUrl!,
+                                  fit: BoxFit.cover,
+                                  errorWidget: (_, __, ___) => const Icon(
+                                      Icons.headphones_rounded),
+                                ),
+                              ),
+                            )
+                          : const Icon(Icons.headphones_rounded),
+                      title: Text(r.title,
+                          maxLines: 2, overflow: TextOverflow.ellipsis),
+                      subtitle: Text(
+                        [
+                          if (r.postDate != 'N/A') r.postDate,
+                          if (r.language != 'N/A') r.language,
+                          if (r.format != 'N/A') r.format,
+                          if (r.bitrate != 'N/A') r.bitrate,
+                          if (r.fileSize != 'N/A') r.fileSize,
+                          if (r.uploader != null) 'by ${r.uploader}',
+                        ].join(' · '),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: IconButton(
+                        icon: Icon(
+                          wished
+                              ? Icons.favorite_rounded
+                              : Icons.favorite_border_rounded,
+                          color: wished ? Colors.red : null,
+                        ),
+                        onPressed: () {
+                          TorrentService.instance.toggleWishlist(
+                            TorrentWishlistItem(
+                              id: r.link,
+                              title: r.title,
+                              coverUrl: r.coverUrl,
+                              detailsLink: r.link,
+                              sizeLabel: r.fileSize,
+                              addedAt: DateTime.now(),
+                            ),
+                          );
+                        },
+                      ),
+                      onTap: () async {
+                        final started = await showTorrentPreviewFromAbb(
+                          context,
+                          r,
+                          onSearchQuery: (q) {
+                            _searchController.text = q;
+                            _onSearchChanged(q);
+                          },
+                        );
+                        if (started == true && mounted) {
+                          _playFlyToDownloadsAnimation(coverUrl: r.coverUrl);
+                        }
+                      },
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ],
+      );
+    }
+    // ────────────────────────────────────────────────────────────────────────
+
     if (_isSearching) {
       return CustomScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
@@ -5234,6 +5952,23 @@ class LibraryScreenState extends State<LibraryScreen>
                         final q = _searchController.text.trim();
                         debugPrint('[RMAB] library CTA tapped (query="$q")');
                         showRmabSearchResultsSheet(context, initialQuery: q);
+                      },
+                    ),
+                  ],
+                  // ── Search AudiobookBay CTA (always shown for non-podcast) ──
+                  if (!libProv.isPodcastLibrary && !_abbSearchMode) ...[
+                    const SizedBox(height: 20),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.cloud_download_rounded,
+                          size: 18),
+                      label: Text(
+                          'Search internet for '
+                          '"${_searchController.text.trim()}"'),
+                      onPressed: () {
+                        setState(() => _abbSearchMode = true);
+                        _loadAbbHistory();
+                        _onSearchChanged(
+                            _searchController.text.trim());
                       },
                     ),
                   ],
@@ -5520,6 +6255,46 @@ class LibraryScreenState extends State<LibraryScreen>
           ),
         ),
       ],
+      if (!libProv.isPodcastLibrary) ...[
+        Padding(
+          padding: const EdgeInsets.only(top: 20),
+          child: Divider(
+              color: cs.outlineVariant.withValues(alpha: 0.4)),
+        ),
+        Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(10),
+            onTap: () {
+              setState(() => _abbSearchMode = true);
+              _onSearchChanged(_searchController.text.trim());
+            },
+            child: Padding(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 4, vertical: 12),
+              child: Row(
+                children: [
+                  Icon(Icons.cloud_download_rounded,
+                      size: 20, color: cs.primary),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'Search internet for '
+                      '"${_searchController.text.trim()}"',
+                      style: tt.bodyMedium?.copyWith(
+                        color: cs.primary,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  Icon(Icons.arrow_forward_rounded,
+                      size: 18, color: cs.primary),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
     ];
 
     return CustomScrollView(
@@ -5533,4 +6308,161 @@ class LibraryScreenState extends State<LibraryScreen>
       ],
     );
   }
+}
+
+class _FlyToDownloadsOverlay extends StatefulWidget {
+  const _FlyToDownloadsOverlay({
+    required this.start,
+    required this.end,
+    required this.onDone,
+    this.coverUrl,
+  });
+
+  final Offset start;
+  final Offset end;
+  final String? coverUrl;
+  final VoidCallback onDone;
+
+  @override
+  State<_FlyToDownloadsOverlay> createState() =>
+      _FlyToDownloadsOverlayState();
+}
+
+class _FlyToDownloadsOverlayState extends State<_FlyToDownloadsOverlay>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+  late final Animation<double> _t;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 650),
+    );
+    _t = CurvedAnimation(parent: _ctrl, curve: Curves.easeInOutCubic);
+    _ctrl.addStatusListener((s) {
+      if (s == AnimationStatus.completed) widget.onDone();
+    });
+    _ctrl.forward();
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return IgnorePointer(
+      child: AnimatedBuilder(
+        animation: _t,
+        builder: (_, __) {
+          final v = _t.value;
+          final pos = Offset.lerp(widget.start, widget.end, v)!;
+          final size = 56.0 * (1.0 - 0.72 * v);
+          // Stay solid all the way past the SearchBar until landing on the topbar icon.
+          final opacity = v < 0.92 ? 1.0 : (1.0 - (v - 0.92) / 0.08);
+          final pulse = v >= 0.82 ? ((v - 0.82) / 0.18).clamp(0.0, 1.0) : 0.0;
+          return Stack(
+            children: [
+              if (pulse > 0)
+                Positioned(
+                  left: widget.end.dx - (20 + 18 * pulse),
+                  top: widget.end.dy - (20 + 18 * pulse),
+                  child: Opacity(
+                    opacity: (1.0 - pulse).clamp(0.0, 1.0),
+                    child: Container(
+                      width: (20 + 18 * pulse) * 2,
+                      height: (20 + 18 * pulse) * 2,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(color: cs.primary, width: 2.5),
+                      ),
+                    ),
+                  ),
+                ),
+              Positioned(
+                left: pos.dx - size / 2,
+                top: pos.dy - size / 2,
+                child: Opacity(
+                  opacity: opacity.clamp(0.0, 1.0),
+                  child: Container(
+                    width: size,
+                    height: size,
+                    decoration: BoxDecoration(
+                      color: cs.primaryContainer,
+                      borderRadius: BorderRadius.circular(size * 0.28),
+                      boxShadow: [
+                        BoxShadow(
+                          color: cs.primary.withValues(alpha: 0.35),
+                          blurRadius: 14,
+                        ),
+                      ],
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: widget.coverUrl != null
+                        ? CachedNetworkImage(
+                            imageUrl: widget.coverUrl!,
+                            fit: BoxFit.cover,
+                            errorWidget: (_, __, ___) => Icon(
+                              Icons.download_rounded,
+                              color: cs.onPrimaryContainer,
+                              size: size * 0.55,
+                            ),
+                          )
+                        : Icon(
+                            Icons.download_rounded,
+                            color: cs.onPrimaryContainer,
+                            size: size * 0.55,
+                          ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _SpotlightBackdropPainter extends CustomPainter {
+  final Offset holeCenter;
+  final double holeRadius;
+  final Color ringColor;
+
+  _SpotlightBackdropPainter({
+    required this.holeCenter,
+    required this.holeRadius,
+    required this.ringColor,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final full = Path()..addRect(Offset.zero & size);
+    final hole = Path()
+      ..addOval(Rect.fromCircle(center: holeCenter, radius: holeRadius));
+    final dimmed = Path.combine(PathOperation.difference, full, hole);
+    canvas.drawPath(
+      dimmed,
+      Paint()..color = Colors.black.withValues(alpha: 0.62),
+    );
+    canvas.drawCircle(
+      holeCenter,
+      holeRadius,
+      Paint()
+        ..color = ringColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.5,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _SpotlightBackdropPainter oldDelegate) =>
+      oldDelegate.holeCenter != holeCenter ||
+      oldDelegate.holeRadius != holeRadius ||
+      oldDelegate.ringColor != ringColor;
 }

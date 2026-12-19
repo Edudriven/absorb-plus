@@ -548,12 +548,16 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
   Future<void> pause() async {
     _service?._markPauseRequested();
     debugPrint('[Handler] pause() called - routing to service');
+    // Start the service pause before any diagnostics awaits below: the
+    // engine stop, optimistic UI flag and media-state refresh must not wait
+    // on logging or Bluetooth probes (instant-pause bug).
+    final servicePause = _service?.pause() ?? _player.pause();
+    _lastHandlerPauseAt = DateTime.now();
     await _logAbsorbDiag('pause');
     final pauseEntryBt = await AudioPlayerService._isBluetoothAudioConnected();
     debugPrint(
       '[ClickDebug] pause() entry: ${_clickDebugSnapshot(btNow: pauseEntryBt)}',
     );
-    _lastHandlerPauseAt = DateTime.now();
     // Android Auto disconnect can dispatch both a MediaButton click and a
     // pause() action simultaneously. The click's 400ms debounce timer would
     // then see playing=false and misinterpret it as "user wants to play",
@@ -579,11 +583,9 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
         _noisyGuardMs = 5000;
       }
     }
-    if (_service != null) {
-      await _service!.pause();
-    } else {
-      await _player.pause();
-    }
+    // The service pause was kicked off at the top; settle it before
+    // returning so callers of the handler see the pause completed.
+    await servicePause;
   }
 
   @override
@@ -1412,6 +1414,12 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
 }
 
 // ─── Singleton service ───
+
+/// Outcome of the shared playback-start gate. Reported per start path so each
+/// can tear its own session state down. [stayPaused] means the user pressed
+/// Pause while the item was still loading, so the item stays loaded and paused
+/// at its saved position instead of playing.
+enum _PlaybackStartGate { start, superseded, stayPaused }
 
 class AudioPlayerService extends ChangeNotifier {
   static final AudioPlayerService _instance = AudioPlayerService._();
@@ -4853,8 +4861,10 @@ class AudioPlayerService extends ChangeNotifier {
         elapsed: startTime,
         chapter: initChapter,
       );
-      await EqualizerService().switchItem(speedKey);
       if (loadOnly) {
+        // The EQ preset still follows the loaded item, but nothing here
+        // blocks or starts audio.
+        unawaited(EqualizerService().switchItem(speedKey));
         // Loaded and idle at the resume position: the lock screen shows the
         // book paused, a headset press has a live target, and the transcript
         // can build its runway - but nothing plays and no session exists
@@ -4876,14 +4886,18 @@ class AudioPlayerService extends ChangeNotifier {
       }
       debugPrint('[Player] Starting local playback at ${speed}x');
       _handler?.refreshPlaybackState();
-      await Future.delayed(const Duration(milliseconds: 200));
-      try {
-        await _setAudioSessionActive(true);
-      } catch (_) {}
-      if (_startSuperseded(gen)) {
+      final gate = await _startPlayerOrStayPaused(gen);
+      if (gate == _PlaybackStartGate.superseded) {
         return _abandonStart(null, null, 'local, before play');
       }
+      if (gate == _PlaybackStartGate.stayPaused) {
+        unawaited(EqualizerService().switchItem(speedKey));
+        return null;
+      }
       _player!.play();
+      // EQ preset switching must never sit between the user's press and
+      // audio starting (2nd-card resume lag): attach it after play, unawaited.
+      unawaited(EqualizerService().switchItem(speedKey));
       _scheduleAudioDiagnostics('local');
       notifyListeners();
       _setupSync();
@@ -5114,19 +5128,20 @@ class AudioPlayerService extends ChangeNotifier {
         elapsed: startTime,
         chapter: initChapter,
       );
-      await EqualizerService().switchItem(itemId);
       debugPrint('[Player] Starting cached session playback at ${speed}x');
       _handler?.refreshPlaybackState();
-      await Future.delayed(const Duration(milliseconds: 200));
-      try {
-        await _setAudioSessionActive(true);
-      } catch (_) {}
-      if (_startSuperseded(playbackGeneration)) {
+      final gate = await _startPlayerOrStayPaused(playbackGeneration);
+      if (gate == _PlaybackStartGate.superseded) {
         dropPendingSession();
         return _abandonStart(null, null, 'cached start, before play');
       }
+      if (gate == _PlaybackStartGate.stayPaused) {
+        unawaited(EqualizerService().switchItem(itemId));
+        return null;
+      }
       _cachedStartReconcileGeneration = playbackGeneration;
       _player!.play();
+      unawaited(EqualizerService().switchItem(itemId));
       _scheduleAudioDiagnostics('cached-session');
       notifyListeners();
       _setupSync();
@@ -5615,17 +5630,18 @@ class AudioPlayerService extends ChangeNotifier {
         elapsed: startTime,
         chapter: initChapter,
       );
-      await EqualizerService().switchItem(itemId);
       debugPrint('[Player] Starting stream playback at ${speed}x');
       _handler?.refreshPlaybackState();
-      await Future.delayed(const Duration(milliseconds: 200));
-      try {
-        await _setAudioSessionActive(true);
-      } catch (_) {}
-      if (_startSuperseded(gen)) {
+      final gate = await _startPlayerOrStayPaused(gen);
+      if (gate == _PlaybackStartGate.superseded) {
         return _abandonStart(api, ownSessionId, 'before play');
       }
+      if (gate == _PlaybackStartGate.stayPaused) {
+        unawaited(EqualizerService().switchItem(itemId));
+        return null;
+      }
       _player!.play();
+      unawaited(EqualizerService().switchItem(itemId));
       _scheduleAudioDiagnostics('stream');
       notifyListeners();
       _setupSync();
@@ -5937,16 +5953,18 @@ class AudioPlayerService extends ChangeNotifier {
         totalDuration,
         chapter: initChapter,
       );
-      await EqualizerService().switchItem(itemId);
       debugPrint('[Player] Transcoded playback starting at ${speed}x');
-      try {
-        await _setAudioSessionActive(true);
-      } catch (_) {}
-      if (_startSuperseded(gen)) {
+      final gate = await _startPlayerOrStayPaused(gen, settle: Duration.zero);
+      if (gate == _PlaybackStartGate.superseded) {
         _abandonStart(api, ownSessionId, 'transcode retry, before play');
         return;
       }
+      if (gate == _PlaybackStartGate.stayPaused) {
+        unawaited(EqualizerService().switchItem(itemId));
+        return;
+      }
       _player!.play();
+      unawaited(EqualizerService().switchItem(itemId));
       _scheduleAudioDiagnostics('transcoded');
       notifyListeners();
       _setupSync();
@@ -7637,6 +7655,47 @@ class AudioPlayerService extends ChangeNotifier {
     return null;
   }
 
+  /// Shared gate for every playItem() start path, run at the last moment
+  /// before audio may start. Re-checks [_pauseRequested] both before the
+  /// settle delay - so a Pause pressed during setAudioSource/seek skips the
+  /// 200ms wait and the audio-session activation entirely - and again right
+  /// before the caller plays. A Pause that landed mid-load leaves the item
+  /// loaded, synced and paused at its saved position instead of audio
+  /// starting anyway (2nd-card resume / instant-pause bug). The superseded
+  /// outcome is reported rather than handled here because each path backs
+  /// its own session state out.
+  Future<_PlaybackStartGate> _startPlayerOrStayPaused(
+    int generation, {
+    Duration settle = const Duration(milliseconds: 200),
+  }) async {
+    if (_pauseRequested) {
+      return _leaveStartPaused('before the settle wait');
+    }
+    await Future.delayed(settle);
+    try {
+      await _setAudioSessionActive(true);
+    } catch (_) {}
+    if (_startSuperseded(generation)) return _PlaybackStartGate.superseded;
+    if (_pauseRequested) {
+      return _leaveStartPaused('right before play');
+    }
+    return _PlaybackStartGate.start;
+  }
+
+  /// Settle a start that lost to a Pause: the player stays at the loaded
+  /// position, paused, and the UI and OS media state say so.
+  _PlaybackStartGate _leaveStartPaused(String where) {
+    debugPrint(
+      '[Player] Pause requested while starting ($where) - keeping the item '
+      'loaded and paused at its saved position',
+    );
+    unawaited(_player?.pause());
+    _optimisticPaused = false;
+    _handler?.refreshPlaybackState();
+    notifyListeners();
+    return _PlaybackStartGate.stayPaused;
+  }
+
   bool get _isCachedStartReconcilePending =>
       _cachedStartReconcileGeneration == _playbackGeneration;
 
@@ -8483,6 +8542,13 @@ class AudioPlayerService extends ChangeNotifier {
     // Play/Pause button switches without waiting for the native engine.
     _optimisticPaused = true;
     notifyListeners();
+    // Stop audio before anything slow runs below, and tell the OS media
+    // controls the new state right away, so the notification and the UI stay
+    // in sync even while a playItem() start is still settling (2nd-card
+    // instant-pause). The engine's future is awaited later, where the pause
+    // used to be issued.
+    final enginePause = _player?.pause();
+    _handler?.refreshPlaybackState();
     debugPrint('[Service] pause() called');
     _playVerifyTimer?.cancel();
     _wasPlayingBeforeInterrupt = false;
@@ -8503,7 +8569,8 @@ class AudioPlayerService extends ChangeNotifier {
       _stuckCheckTimer!.cancel();
       _stuckCheckTimer = null;
     }
-    await _player?.pause();
+    // Engine pause was already issued at the top of pause(); settle it here.
+    await enginePause;
     // Engine has confirmed the pause; clear the optimistic flag and let
     // isPlaying read the real engine state going forward.
     _optimisticPaused = false;
@@ -8511,6 +8578,7 @@ class AudioPlayerService extends ChangeNotifier {
     _onPlaybackStateChangedCallback?.call(false);
 
     notifyListeners();
+    _handler?.refreshPlaybackState();
     // A pause while the item is still loading has nothing to save: the
     // player sits at zero until its start seek lands, and saving that sent
     // 0:00 to the server (GH #479). The start keeps the saved position.
@@ -8812,7 +8880,8 @@ class AudioPlayerService extends ChangeNotifier {
 
     if (show != null) {
       showTitle = show.title;
-      showCover = show.coverUrl;
+      showCover =
+          PodcastFeedService.instance.getCachedCoverPath(showId) ?? show.coverUrl;
       episodesList = show.episodes.map((e) => {
         'id': e.id,
         'title': e.title,
@@ -8833,6 +8902,33 @@ class AudioPlayerService extends ChangeNotifier {
       }
     }
 
+    // When offline (manual offline mode or no network), only consider
+    // episodes that are downloaded on-device so Prev/Next steps to the
+    // prev/next available episode instead of failing on a non-downloaded one.
+    final prefs = _prefs ?? await SharedPreferences.getInstance();
+    final manualOffline = prefs.getBool('manual_offline_mode') ?? false;
+    final conn = await Connectivity().checkConnectivity();
+    final noNet = conn.length == 1 && conn.first == ConnectivityResult.none;
+    if (manualOffline || noNet) {
+      final dlService = DownloadService();
+      if (episodesList.isEmpty) {
+        for (final dl in dlService.downloadedItems) {
+          if (dl.itemId.startsWith('$showId-') && dl.itemId.length > 37) {
+            final epId = dl.itemId.substring(37);
+            episodesList.add({
+              'id': epId,
+              'title': dl.title ?? 'Untitled Episode',
+              'duration': 0.0,
+              'pubDate': 0,
+            });
+          }
+        }
+      }
+      episodesList = episodesList
+          .where((e) => dlService.isDownloaded('$showId-${e['id']}'))
+          .toList();
+    }
+
     if (episodesList.isEmpty) return;
 
     final curIdx = episodesList.indexWhere((e) => e['id'] == curEpId);
@@ -8850,6 +8946,11 @@ class AudioPlayerService extends ChangeNotifier {
 
     if (targetIdx < 0 || targetIdx >= episodesList.length) {
       debugPrint('[Service] No ${next ? "next" : "previous"} episode available (target=$targetIdx, total=${episodesList.length})');
+      showNavigatorOverlayToast(
+        rootNavigatorKey.currentState,
+        next ? 'No next episode available' : 'No previous episode available',
+        icon: Icons.podcasts_rounded,
+      );
       return;
     }
 

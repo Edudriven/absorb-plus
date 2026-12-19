@@ -117,7 +117,7 @@ Future<DeleteChoice?> showDeleteConfirmDialog(
                 backgroundColor: cs.error,
                 foregroundColor: cs.onError,
               ),
-              child: Text(confirmLabel ?? l.delete),
+              child: Text(hard ? 'Delete Permanently' : (confirmLabel ?? l.remove)),
             ),
           ],
         ),

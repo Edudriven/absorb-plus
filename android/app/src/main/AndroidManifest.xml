@@ -32,7 +32,7 @@
     <uses-feature android:name="android.software.leanback" android:required="false"/>
     <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
 
-    <application android:label="@string/app_name" android:name="${applicationName}" android:icon="@mipmap/ic_launcher" android:banner="@drawable/tv_banner" android:networkSecurityConfig="@xml/network_security_config" android:largeHeap="true" android:requestLegacyExternalStorage="true">
+    <application android:label="@string/app_name" android:name="${applicationName}" android:icon="@mipmap/ic_launcher" android:banner="@drawable/tv_banner" android:networkSecurityConfig="@xml/network_security_config" android:largeHeap="true" android:requestLegacyExternalStorage="true" android:allowNativeHeapPointerTagging="false">
 
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:supportsPictureInPicture="true" android:theme="@style/LaunchTheme" android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode" android:hardwareAccelerated="true" android:windowSoftInputMode="adjustResize">
             <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/NormalTheme"/>
@@ -49,13 +49,26 @@
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="absorb" android:host="setup"/>
                 <data android:scheme="absorb" android:host="tv"/>
+                <data android:scheme="absorb" android:host="wishlist"/>
+                <data android:scheme="absorb" android:host="podcast"/>
+                <data android:scheme="absorb" android:host="episode"/>
+            </intent-filter>
+            <!-- Verified App Links for encrypted Wishlist & Podcast sharing -->
+            <intent-filter android:label="Absorb Share" android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="https" android:host="absorb-share.pages.dev" android:pathPrefix="/w"/>
+                <data android:scheme="https" android:host="absorb-share.pages.dev" android:pathPrefix="/p"/>
+                <data android:scheme="https" android:host="absorb-share.pages.dev" android:pathPrefix="/e"/>
+                <data android:scheme="https" android:host="absorb-share.pages.dev" android:pathPrefix="/episode"/>
             </intent-filter>
             <!-- The Google TV / Android TV home screen entry. -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
             </intent-filter>
-            <!-- Open supported media files (.mp3, .m4a, .m4b, .epub) directly from file manager -->
+            <!-- Open supported media files (audiobooks & local ebooks) directly from file manager -->
             <intent-filter android:label="MyAbsorb">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -64,8 +77,19 @@
                 <data android:scheme="content" />
                 <data android:mimeType="audio/mpeg" />
                 <data android:mimeType="audio/mp4" />
+                <data android:mimeType="audio/x-m4a" />
                 <data android:mimeType="audio/x-m4b" />
+                <data android:mimeType="audio/aac" />
+                <data android:mimeType="audio/flac" />
+                <data android:mimeType="audio/ogg" />
+                <data android:mimeType="audio/opus" />
+                <data android:mimeType="audio/wav" />
+                <data android:mimeType="audio/x-wav" />
+                <data android:mimeType="audio/x-ms-wma" />
                 <data android:mimeType="application/epub+zip" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="application/x-mobipocket-ebook" />
+                <data android:mimeType="application/vnd.comicbook+zip" />
             </intent-filter>
             <intent-filter android:label="MyAbsorb">
                 <action android:name="android.intent.action.VIEW" />
@@ -73,6 +97,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="file" />
                 <data android:scheme="content" />
+                <data android:host="*" />
                 <data android:mimeType="*/*" />
                 <data android:pathPattern=".*\\.m4b" />
                 <data android:pathPattern=".*\\.M4B" />
@@ -80,8 +105,34 @@
                 <data android:pathPattern=".*\\.MP3" />
                 <data android:pathPattern=".*\\.m4a" />
                 <data android:pathPattern=".*\\.M4A" />
+                <data android:pathPattern=".*\\.aac" />
+                <data android:pathPattern=".*\\.AAC" />
+                <data android:pathPattern=".*\\.flac" />
+                <data android:pathPattern=".*\\.FLAC" />
+                <data android:pathPattern=".*\\.opus" />
+                <data android:pathPattern=".*\\.OPUS" />
+                <data android:pathPattern=".*\\.ogg" />
+                <data android:pathPattern=".*\\.OGG" />
+                <data android:pathPattern=".*\\.wav" />
+                <data android:pathPattern=".*\\.WAV" />
+                <data android:pathPattern=".*\\.wma" />
+                <data android:pathPattern=".*\\.WMA" />
                 <data android:pathPattern=".*\\.epub" />
                 <data android:pathPattern=".*\\.EPUB" />
+                <data android:pathPattern=".*\\.pdf" />
+                <data android:pathPattern=".*\\.PDF" />
+                <data android:pathPattern=".*\\.cbz" />
+                <data android:pathPattern=".*\\.CBZ" />
+                <data android:pathPattern=".*\\.mobi" />
+                <data android:pathPattern=".*\\.MOBI" />
+                <data android:pathPattern=".*\\.azw3" />
+                <data android:pathPattern=".*\\.AZW3" />
+                <data android:pathPattern=".*\\.azw" />
+                <data android:pathPattern=".*\\.AZW" />
+                <data android:pathPattern=".*\\.fb2" />
+                <data android:pathPattern=".*\\.FB2" />
+                <data android:pathPattern=".*\\.kepub" />
+                <data android:pathPattern=".*\\.KEPUB" />
             </intent-filter>
             <!-- Open .absorb settings/account backup files directly from file manager -->
             <intent-filter android:label="MyAbsorb Backup">
@@ -90,9 +141,37 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="file" />
                 <data android:scheme="content" />
+                <data android:host="*" />
                 <data android:mimeType="*/*" />
                 <data android:pathPattern=".*\\.absorb" />
                 <data android:pathPattern=".*\\.ABSORB" />
+            </intent-filter>
+            <!-- Open magnet: URIs from browser or other apps -->
+            <intent-filter android:label="MyAbsorb Torrent">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="magnet" />
+            </intent-filter>
+            <!-- Open .torrent files from file manager or browser -->
+            <intent-filter android:label="MyAbsorb Torrent">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="file" />
+                <data android:scheme="content" />
+                <data android:mimeType="application/x-bittorrent" />
+            </intent-filter>
+            <intent-filter android:label="MyAbsorb Torrent">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="file" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.torrent" />
+                <data android:pathPattern=".*\\.TORRENT" />
             </intent-filter>
         </activity>
 
@@ -313,6 +392,15 @@
             android:name=".CastForegroundService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+
+        <!-- Torrent download engine (libtorrent4j).  dataSync keeps it alive
+             while files are transferring and is consistent with the other
+             download services already declared in this manifest. -->
+        <service
+            android:name=".TorrentForegroundService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- The Cast SDK's own session-resume service ships with no
              foregroundServiceType, so startForeground() throws on API 34+ and

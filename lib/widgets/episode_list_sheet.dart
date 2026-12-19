@@ -17,6 +17,8 @@ import '../services/audio_player_service.dart';
 import '../services/download_service.dart';
 import '../services/progress_sync_service.dart';
 import '../services/chromecast_service.dart';
+import '../services/podcast_feed_service.dart';
+import '../services/share_link_service.dart';
 import '../providers/auth_provider.dart';
 import '../screens/admin_podcasts_screen.dart';
 import '../services/socket_service.dart';
@@ -29,6 +31,368 @@ import 'action_pill.dart';
 import 'adaptive_modal.dart';
 import 'tints.dart';
 export 'episode_detail_sheet.dart';
+
+
+// ═══════════════════════════════════════════════════════════════
+//  Podcast Actions Sheet — reusable overflow menu
+// ═══════════════════════════════════════════════════════════════
+
+/// Shows the podcast overflow/actions bottom sheet for [podcastItem].
+///
+/// Can be opened from [EpisodeListSheet] (which passes its current state via
+/// the optional callbacks) or from any other widget such as the Library grid
+/// (callbacks omitted — the sheet reads state fresh from providers).
+///
+/// The [episodes] list is used to calculate download counts; leave empty when
+/// calling from the library grid.
+/// [autoDownloadEnabled] and [hideFinished] are the in-sheet cached values.
+/// Callbacks fire after the user confirms an action so the caller can update
+/// its own local state without re-reading providers.
+Future<void> showPodcastActionsSheet(
+  BuildContext context,
+  Map<String, dynamic> podcastItem, {
+  List<dynamic> episodes = const [],
+  bool autoDownloadEnabled = false,
+  bool hideFinished = false,
+  VoidCallback? onDownloadAll,
+  void Function(bool autoDownloadEnabled)? onAutoDownloadChanged,
+  void Function(bool subscribed)? onSubscribedChanged,
+  VoidCallback? onShowNewEpisodePositionPicker,
+  VoidCallback? onToggleHideFinished,
+  VoidCallback? onShowAdminSettings,
+  /// Called after a successful unsubscribe so the caller can close itself or
+  /// refresh its own state.
+  VoidCallback? onUnsubscribed,
+}) async {
+  final cs = Theme.of(context).colorScheme;
+  final l = AppLocalizations.of(context)!;
+  final lib = context.read<LibraryProvider>();
+  final auth = context.read<AuthProvider>();
+  final isAdmin = auth.isAdmin;
+
+  final itemId = podcastItem['id'] as String? ?? '';
+  final media = podcastItem['media'] as Map<String, dynamic>? ?? {};
+  final metadata = media['metadata'] as Map<String, dynamic>? ?? {};
+  final title = metadata['title'] as String? ??
+      podcastItem['title'] as String? ??
+      AppLocalizations.of(context)!.adminPodcastsPodcastFallback;
+  final author = metadata['author'] as String? ?? podcastItem['author'] as String? ?? '';
+  final metadataFeedUrl = metadata['feedUrl'] as String?;
+  final String? feedUrl = (metadataFeedUrl != null && metadataFeedUrl.isNotEmpty)
+      ? metadataFeedUrl
+      : PodcastFeedService.instance.shows
+          .where((s) => s.id == itemId)
+          .firstOrNull
+          ?.feedUrl;
+
+  // Determine if this is a standalone RSS-subscribed show (not an ABS server
+  // podcast). Such shows have no ABS item ID but do appear in PodcastFeedService.
+  final isRssShow = PodcastFeedService.instance.shows.any(
+    (s) => s.id == itemId || (feedUrl != null && s.feedUrl == feedUrl),
+  );
+
+  bool subscribed = lib.isPodcastSubscribed(itemId);
+  bool localAutoDownload = autoDownloadEnabled;
+  if (itemId.isNotEmpty) localAutoDownload = lib.isRollingDownloadEnabled(itemId);
+
+  // Compute download count from provided episodes list.
+  int downloaded = 0;
+  if (!AppPlatform.lacksPhonePlugins && episodes.isNotEmpty) {
+    final dl = DownloadService();
+    for (final ep in episodes) {
+      final eid = (ep as Map<String, dynamic>)['id'] as String? ?? '';
+      if (dl.isDownloaded('$itemId-$eid')) downloaded++;
+    }
+  }
+  final allDownloaded =
+      !AppPlatform.lacksPhonePlugins && episodes.isNotEmpty && downloaded == episodes.length;
+
+  // Cover URL for sharing.
+  final String? coverUrlForShare = auth.apiService?.getCoverUrl(itemId) ??
+      PodcastFeedService.instance.shows
+          .where((s) => s.id == itemId)
+          .firstOrNull
+          ?.coverUrl;
+
+  await showAdaptiveActionMenu(
+    context: context,
+    backgroundColor: Theme.of(context).bottomSheetTheme.backgroundColor,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    ),
+    builder: (ctx) {
+      return StatefulBuilder(
+        builder: (ctx2, setMenuState) {
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 16),
+                    decoration: BoxDecoration(
+                      color: cs.onSurface.withValues(alpha: 0.24),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                ActionPillGrid(items: [
+                  if (onDownloadAll != null && !AppPlatform.lacksPhonePlugins && !allDownloaded)
+                    ActionPillData(
+                      icon: Icons.download_rounded,
+                      label: downloaded > 0
+                          ? l.downloadRemainingCount(episodes.length - downloaded)
+                          : l.downloadAll,
+                      onTap: () {
+                        Navigator.pop(ctx2);
+                        onDownloadAll();
+                      },
+                    ),
+                  if (!AppPlatform.lacksPhonePlugins && itemId.isNotEmpty)
+                    ActionPillData(
+                      icon: localAutoDownload
+                          ? Icons.downloading_rounded
+                          : Icons.download_outlined,
+                      label: localAutoDownload ? l.turnAutoDownloadOff : l.turnAutoDownloadOn,
+                      onTap: () async {
+                        Navigator.pop(ctx2);
+                        await lib.toggleRollingDownload(itemId, name: title, kind: 'podcast');
+                        final newVal = lib.isRollingDownloadEnabled(itemId);
+                        onAutoDownloadChanged?.call(newVal);
+                      },
+                    ),
+                  if (itemId.isNotEmpty)
+                    ActionPillData(
+                      icon: subscribed
+                          ? Icons.notifications_active_rounded
+                          : Icons.notifications_none_rounded,
+                      label: subscribed
+                          ? l.episodeListUnsubscribeFromNewEpisodes
+                          : l.episodeListSubscribeToNewEpisodes,
+                      onTap: () async {
+                        Navigator.pop(ctx2);
+                        if (subscribed) {
+                          await lib.unsubscribePodcast(itemId);
+                          onSubscribedChanged?.call(false);
+                        } else {
+                          final confirm = await showDialog<bool>(
+                            context: context,
+                            builder: (dCtx) => AlertDialog(
+                              icon: const Icon(Icons.notifications_active_rounded),
+                              title: Text(l.episodeListSubscribeTitle),
+                              content: Text(l.episodeListSubscribeContent),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(dCtx, false),
+                                  child: Text(l.cancel),
+                                ),
+                                FilledButton(
+                                  onPressed: () => Navigator.pop(dCtx, true),
+                                  child: Text(l.episodeListSubscribe),
+                                ),
+                              ],
+                            ),
+                          );
+                          if (confirm == true && context.mounted) {
+                            await lib.subscribePodcast(itemId);
+                            onSubscribedChanged?.call(true);
+                            onShowNewEpisodePositionPicker?.call();
+                          }
+                        }
+                      },
+                    ),
+                  if (itemId.isNotEmpty && subscribed && onShowNewEpisodePositionPicker != null)
+                    ActionPillData(
+                      icon: Icons.low_priority_rounded,
+                      label: l.episodeListNewEpisodePosition,
+                      onTap: () {
+                        Navigator.pop(ctx2);
+                        onShowNewEpisodePositionPicker();
+                      },
+                    ),
+                  if (onToggleHideFinished != null)
+                    ActionPillData(
+                      icon: hideFinished
+                          ? Icons.visibility_rounded
+                          : Icons.visibility_off_rounded,
+                      label: hideFinished
+                          ? l.episodeListShowFinishedEpisodes
+                          : l.episodeListHideFinishedEpisodes,
+                      onTap: () {
+                        Navigator.pop(ctx2);
+                        onToggleHideFinished();
+                      },
+                    ),
+                  if (feedUrl != null && feedUrl.isNotEmpty)
+                    ActionPillData(
+                      icon: Icons.share_rounded,
+                      label: 'Share podcast',
+                      onTap: () async {
+                        final isOffline = lib.isOffline;
+                        Navigator.pop(ctx2);
+                        if (isOffline) {
+                          await ShareLinkService.showShareErrorDialog(
+                            context,
+                            message: ShareLinkService.offlineMessage,
+                          );
+                          return;
+                        }
+                        final ok = await ShareLinkService.sharePodcast(
+                          title: title,
+                          feedUrl: feedUrl,
+                          author: author,
+                          coverUrl: coverUrlForShare ?? '',
+                        );
+                        if (!ok && context.mounted) {
+                          await ShareLinkService.showShareErrorDialog(context);
+                        }
+                      },
+                    ),
+                  // Unsubscribe (RSS standalone shows only)
+                  if (isRssShow && itemId.isNotEmpty)
+                    ActionPillData(
+                      icon: Icons.remove_circle_outline_rounded,
+                      label: 'Unsubscribe',
+                      tint: Theme.of(context).colorScheme.error,
+                      onTap: () async {
+                        Navigator.pop(ctx2);
+                        await _confirmUnsubscribe(
+                          context,
+                          podcastItem: podcastItem,
+                          itemId: itemId,
+                          title: title,
+                          feedUrl: feedUrl,
+                          onUnsubscribed: onUnsubscribed,
+                        );
+                      },
+                    ),
+                  if (isAdmin && itemId.isNotEmpty && onShowAdminSettings != null)
+                    ActionPillData(
+                      icon: Icons.settings_rounded,
+                      label: l.episodeListShowSettings,
+                      onTap: () {
+                        Navigator.pop(ctx2);
+                        onShowAdminSettings();
+                      },
+                    ),
+                ]),
+              ]),
+            ),
+          );
+        },
+      );
+    },
+  );
+}
+
+/// Shows a confirmation dialog before unsubscribing from an RSS podcast,
+/// with an optional checkbox to also delete downloaded episodes.
+Future<void> _confirmUnsubscribe(
+  BuildContext context, {
+  required Map<String, dynamic> podcastItem,
+  required String itemId,
+  required String title,
+  String? feedUrl,
+  VoidCallback? onUnsubscribed,
+}) async {
+  final cs = Theme.of(context).colorScheme;
+  final l = AppLocalizations.of(context)!;
+
+  // Count how many episodes are downloaded for this show.
+  final dl = DownloadService();
+  final media = podcastItem['media'] as Map<String, dynamic>? ?? {};
+  final episodes = media['episodes'] as List? ?? [];
+  final downloadedKeys = <String>[];
+  if (!AppPlatform.lacksPhonePlugins) {
+    for (final ep in episodes) {
+      final eid = (ep as Map<String, dynamic>)['id'] as String? ?? '';
+      final key = '$itemId-$eid';
+      if (dl.isDownloaded(key)) downloadedKeys.add(key);
+    }
+    // Also check PodcastFeedService episodes
+    if (downloadedKeys.isEmpty) {
+      final show = PodcastFeedService.instance.findShow(itemId);
+      if (show != null) {
+        for (final ep in show.episodes) {
+          final key = '$itemId-${ep.id}';
+          if (dl.isDownloaded(key) || dl.isDownloaded(ep.id)) {
+            downloadedKeys.add(dl.isDownloaded(key) ? key : ep.id);
+          }
+        }
+      }
+    }
+  }
+  final hasDownloads = downloadedKeys.isNotEmpty;
+
+  bool deleteDownloads = false;
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dCtx) => StatefulBuilder(
+      builder: (dCtx2, setDialogState) => AlertDialog(
+        icon: Icon(Icons.remove_circle_outline_rounded, color: cs.error),
+        title: Text('Unsubscribe from $title?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'You will stop receiving new episodes and this podcast will be removed from your library.',
+              style: Theme.of(dCtx2).textTheme.bodyMedium,
+            ),
+            if (hasDownloads) ...[
+              const SizedBox(height: 12),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: deleteDownloads,
+                onChanged: (v) =>
+                    setDialogState(() => deleteDownloads = v ?? false),
+                title: Text(
+                  'Also delete ${downloadedKeys.length} downloaded episode${downloadedKeys.length == 1 ? '' : 's'}',
+                  style: Theme.of(dCtx2).textTheme.bodySmall,
+                ),
+                controlAffinity: ListTileControlAffinity.leading,
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx2, false),
+            child: Text(l.cancel),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: cs.error),
+            onPressed: () => Navigator.pop(dCtx2, true),
+            child: const Text('Unsubscribe'),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  if (confirmed != true || !context.mounted) return;
+
+  // Delete downloads first if requested.
+  if (deleteDownloads && hasDownloads) {
+    for (final key in downloadedKeys) {
+      await dl.deleteDownload(key, byUser: true);
+    }
+  }
+
+  // Unsubscribe from the RSS show.
+  await PodcastFeedService.instance.unsubscribe(itemId);
+  if (context.mounted) {
+    final lib = context.read<LibraryProvider>();
+    await lib.unsubscribePodcast(itemId);
+    // Reload libraries and bump booksRevision so the show disappears from the grid immediately.
+    await lib.loadLibraries();
+    lib.bumpBooksRevision();
+  }
+
+  onUnsubscribed?.call();
+}
 
 /// Bottom sheet that shows a podcast's episode list.
 /// Mirrors the UX of [BookDetailSheet] but adapted for podcast shows.
@@ -226,7 +590,34 @@ class _EpisodeListSheetState extends State<EpisodeListSheet> {
     final auth = context.read<AuthProvider>();
     final api = auth.apiService;
     if (api == null || lib.isOffline) {
-      setState(() => _isLoading = false);
+      await PodcastFeedService.instance.loadSubscribedShows();
+      final feedShow = PodcastFeedService.instance.findShow(_itemId);
+      if (feedShow != null && mounted) {
+        final full = feedShow.toAbsItem(PodcastFeedService.podcastLibraryId);
+        final fullMedia = full['media'] as Map<String, dynamic>? ?? {};
+        final episodes = fullMedia['episodes'] as List<dynamic>? ?? [];
+        setState(() {
+          _podcastItem = full;
+          _episodes = _sortEpisodes(episodes);
+          _isLoading = false;
+        });
+        return;
+      }
+      final dlEps = DownloadService()
+          .downloadedItems
+          .where((d) =>
+              d.itemId.startsWith('$_itemId-') && d.itemId.length > 37)
+          .map((d) => <String, dynamic>{
+                'id': d.itemId.substring(37),
+                'title': d.title ?? 'Episode',
+              })
+          .toList();
+      if (mounted) {
+        setState(() {
+          if (dlEps.isNotEmpty) _episodes = _sortEpisodes(dlEps);
+          _isLoading = false;
+        });
+      }
       return;
     }
 
@@ -651,103 +1042,41 @@ class _EpisodeListSheetState extends State<EpisodeListSheet> {
   }
 
   void _showPodcastMoreSheet(ColorScheme cs, bool allDownloaded, int downloaded) {
-    final l = AppLocalizations.of(context)!;
-    final isAdmin = context.read<AuthProvider>().isAdmin;
-    showAdaptiveActionMenu(
-      context: context,
-      backgroundColor: Theme.of(context).bottomSheetTheme.backgroundColor,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (ctx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-            child: Column(mainAxisSize: MainAxisSize.min, children: [
-              Center(child: Container(width: 40, height: 4, margin: const EdgeInsets.only(bottom: 16),
-                decoration: BoxDecoration(color: cs.onSurface.withValues(alpha: 0.24), borderRadius: BorderRadius.circular(2)))),
-              ActionPillGrid(items: [
-                if (!AppPlatform.lacksPhonePlugins && !allDownloaded)
-                  ActionPillData(
-                    icon: Icons.download_rounded,
-                    label: downloaded > 0 ? l.downloadRemainingCount(_episodes.length - downloaded) : l.downloadAll,
-                    onTap: () { Navigator.pop(ctx); _downloadAll(); }),
-                if (!AppPlatform.lacksPhonePlugins && _itemId.isNotEmpty)
-                  ActionPillData(
-                    icon: _autoDownloadEnabled ? Icons.downloading_rounded : Icons.download_outlined,
-                    label: _autoDownloadEnabled ? l.turnAutoDownloadOff : l.turnAutoDownloadOn,
-                    onTap: () async {
-                      Navigator.pop(ctx);
-                      final lib = context.read<LibraryProvider>();
-                      await lib.toggleRollingDownload(_itemId,
-                          name: _title, kind: 'podcast');
-                      setState(() => _autoDownloadEnabled = lib.isRollingDownloadEnabled(_itemId));
-                    }),
-                if (_itemId.isNotEmpty)
-                  ActionPillData(
-                    icon: _subscribed ? Icons.notifications_active_rounded : Icons.notifications_none_rounded,
-                    label: _subscribed ? l.episodeListUnsubscribeFromNewEpisodes : l.episodeListSubscribeToNewEpisodes,
-                    onTap: () async {
-                      Navigator.pop(ctx);
-                      if (_subscribed) {
-                        final lib = context.read<LibraryProvider>();
-                        await lib.unsubscribePodcast(_itemId);
-                        if (mounted) setState(() => _subscribed = false);
-                      } else {
-                        final confirm = await showDialog<bool>(
-                          context: context,
-                          builder: (dCtx) => AlertDialog(
-                            icon: const Icon(Icons.notifications_active_rounded),
-                            title: Text(l.episodeListSubscribeTitle),
-                            content: Text(l.episodeListSubscribeContent),
-                            actions: [
-                              TextButton(onPressed: () => Navigator.pop(dCtx, false), child: Text(l.cancel)),
-                              FilledButton(onPressed: () => Navigator.pop(dCtx, true), child: Text(l.episodeListSubscribe)),
-                            ],
-                          ),
-                        );
-                        if (confirm == true && mounted) {
-                          final lib = context.read<LibraryProvider>();
-                          await lib.subscribePodcast(_itemId);
-                          setState(() => _subscribed = true);
-                          // Surface where new episodes will land right after
-                          // subscribing; the position pill lets them change it
-                          // later.
-                          if (mounted) _showNewEpisodePositionPicker();
-                        }
-                      }
-                    }),
-                if (_itemId.isNotEmpty && _subscribed)
-                  ActionPillData(
-                    icon: Icons.low_priority_rounded,
-                    label: l.episodeListNewEpisodePosition,
-                    onTap: () { Navigator.pop(ctx); _showNewEpisodePositionPicker(); }),
-                ActionPillData(
-                  icon: _hideFinished ? Icons.visibility_rounded : Icons.visibility_off_rounded,
-                  label: _hideFinished ? l.episodeListShowFinishedEpisodes : l.episodeListHideFinishedEpisodes,
-                  onTap: () { Navigator.pop(ctx); _toggleHideFinished(); }),
-                if (isAdmin && _itemId.isNotEmpty)
-                  ActionPillData(
-                    icon: Icons.settings_rounded,
-                    label: l.episodeListShowSettings,
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      final libraryId = _podcastItem['libraryId'] as String? ??
-                          context.read<LibraryProvider>().selectedLibraryId ??
-                          '';
-                      unawaited(showPodcastAdminSettings(
-                        context,
-                        item: _podcastItem,
-                        libraryId: libraryId,
-                        onChanged: () => unawaited(_refreshShowFromServer()),
-                      ));
-                    }),
-              ]),
-            ]),
-          ),
-        );
+    // Re-read subscription state from provider before opening the sheet.
+    _subscribed = context.read<LibraryProvider>().isPodcastSubscribed(_itemId);
+
+    unawaited(showPodcastActionsSheet(
+      context,
+      _podcastItem,
+      episodes: _episodes,
+      autoDownloadEnabled: _autoDownloadEnabled,
+      hideFinished: _hideFinished,
+      onDownloadAll: _downloadAll,
+      onAutoDownloadChanged: (val) {
+        if (mounted) setState(() => _autoDownloadEnabled = val);
       },
-    );
+      onSubscribedChanged: (val) {
+        if (mounted) setState(() => _subscribed = val);
+        if (val && mounted) _showNewEpisodePositionPicker();
+      },
+      onShowNewEpisodePositionPicker: _showNewEpisodePositionPicker,
+      onToggleHideFinished: _toggleHideFinished,
+      onShowAdminSettings: () {
+        final libraryId = _podcastItem['libraryId'] as String? ??
+            context.read<LibraryProvider>().selectedLibraryId ??
+            '';
+        unawaited(showPodcastAdminSettings(
+          context,
+          item: _podcastItem,
+          libraryId: libraryId,
+          onChanged: () => unawaited(_refreshShowFromServer()),
+        ));
+      },
+      onUnsubscribed: () {
+        // Close the EpisodeListSheet after unsubscribing.
+        if (mounted) Navigator.of(context).pop();
+      },
+    ));
   }
 
   void _showNewEpisodePositionPicker() {
@@ -825,6 +1154,13 @@ class _EpisodeListSheetState extends State<EpisodeListSheet> {
     final l = AppLocalizations.of(context)!;
     final lib = context.watch<LibraryProvider>();
     final coverUrl = _coverUrl;
+    // The provider is the single source of truth for subscriptions; watching
+    // it here keeps the bell label and the "Subscribed" chip in lockstep with
+    // toggles made anywhere else (grid tiles, share flow) without waiting
+    // for this sheet's own setState.
+    if (_subscribed != lib.isPodcastSubscribed(_itemId)) {
+      _subscribed = lib.isPodcastSubscribed(_itemId);
+    }
 
     return Container(
       clipBehavior: Clip.antiAlias,
@@ -837,9 +1173,11 @@ class _EpisodeListSheetState extends State<EpisodeListSheet> {
         if (coverUrl != null)
           Positioned.fill(
             child: RepaintBoundary(
-              child: CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, 
+              child: CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet,
                 imageUrl: coverUrl, fit: BoxFit.cover,
                 httpHeaders: lib.mediaHeaders,
+                memCacheWidth: 600,
+                maxWidthDiskCache: 800,
                 imageBuilder: (_, p) => ImageFiltered(
                   imageFilter: ImageFilter.blur(sigmaX: 50, sigmaY: 50, tileMode: TileMode.decal),
                   child: Image(image: p, fit: BoxFit.cover)),
@@ -942,13 +1280,20 @@ class _EpisodeListSheetState extends State<EpisodeListSheet> {
                     const SizedBox(width: 8),
                     GestureDetector(
                       onTap: () {
-                        final visible = _hideFinished
-                            ? _episodes.where((e) {
-                                final ep = e as Map<String, dynamic>;
-                                final epId = ep['id'] as String? ?? '';
-                                return lib.getEpisodeProgressData(_itemId, epId)?['isFinished'] != true;
-                              }).toList()
-                            : _episodes;
+                        final offline = lib.isOffline;
+                        final dl = DownloadService();
+                        final visible = _episodes.where((e) {
+                          final ep = e as Map<String, dynamic>;
+                          final epId = ep['id'] as String? ?? '';
+                          if (offline && !dl.isDownloaded('$_itemId-$epId')) {
+                            return false;
+                          }
+                          if (_hideFinished &&
+                              lib.getEpisodeProgressData(_itemId, epId)?['isFinished'] == true) {
+                            return false;
+                          }
+                          return true;
+                        }).toList();
                         setState(() {
                           if (_selectedEpisodeIds.length == visible.length) {
                             _selectedEpisodeIds.clear();
@@ -1012,13 +1357,25 @@ class _EpisodeListSheetState extends State<EpisodeListSheet> {
                         ],
                       )
                     : Builder(builder: (context) {
-                        final visibleEpisodes = _hideFinished
-                            ? _episodes.where((e) {
+                        final offline = lib.isOffline;
+                        final dl = DownloadService();
+                        final visibleEpisodes = (!offline && !_hideFinished)
+                            ? _episodes
+                            : _episodes.where((e) {
                                 final ep = e as Map<String, dynamic>;
                                 final epId = ep['id'] as String? ?? '';
-                                return lib.getEpisodeProgressData(_itemId, epId)?['isFinished'] != true;
-                              }).toList()
-                            : _episodes;
+                                if (offline &&
+                                    !dl.isDownloaded('$_itemId-$epId')) {
+                                  return false;
+                                }
+                                if (_hideFinished &&
+                                    lib.getEpisodeProgressData(
+                                            _itemId, epId)?['isFinished'] ==
+                                        true) {
+                                  return false;
+                                }
+                                return true;
+                              }).toList();
                         return ListView.builder(
                           controller: widget.scrollController,
                           padding: EdgeInsets.only(bottom: (_selectMode && _selectedEpisodeIds.isNotEmpty ? 64.0 : 32.0) + MediaQuery.of(context).viewPadding.bottom),

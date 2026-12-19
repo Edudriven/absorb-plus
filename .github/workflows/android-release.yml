@@ -45,6 +45,8 @@ jobs:
           channel: stable
           cache: true
 
+      - uses: gradle/actions/setup-gradle@v4
+
       - name: Read pubspec version
         id: version
         env:
@@ -78,7 +80,8 @@ jobs:
           python3 - <<'PY'
           import os, re, pathlib
           v = os.environ["VERSION_NAME"]
-          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          src = pathlib.Path("CHANGESUMMARY.md") if pathlib.Path("CHANGESUMMARY.md").exists() else pathlib.Path("CHANGELOG.md")
+          text = src.read_text(encoding="utf-8")
           pattern = re.compile(
               rf"^##\s+v?{re.escape(v)}\b.*?\n(.*?)(?=^##\s+|\Z)",
               re.M | re.S,

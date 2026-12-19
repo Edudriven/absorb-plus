@@ -565,13 +565,13 @@ class HomeScreenState extends State<HomeScreen>
         if (mounted && v != _showSubtitles) setState(() => _showSubtitles = v);
       });
     }
-    if (lib.isLoading) {
+    if (lib.isLoading && lib.personalizedSections.isEmpty) {
       // Reset cache so stale data isn't shown after a user switch
       // (where the new user may have the same number of sections).
       _cachedSections = null;
       _cachedClItems = null;
       _lastSectionsRef = null;
-    } else {
+    } else if (lib.personalizedSections.isNotEmpty) {
       _refreshFilteredCache(lib);
     }
     final selectableHomeItems = selectionAvailable
@@ -816,8 +816,8 @@ class HomeScreenState extends State<HomeScreen>
 
                   // (Continue Listening is now rendered in the generic sections loop below)
 
-                  // ── Loading shimmer ──
-                  if (lib.isLoading) ...[
+                  // ── Loading shimmer (only when no sections are available yet) ──
+                  if (lib.isLoading && lib.personalizedSections.isEmpty) ...[
                     const SliverToBoxAdapter(child: SizedBox(height: 16)),
                     const SliverToBoxAdapter(child: ShimmerHeroCard()),
                     const SliverToBoxAdapter(child: SizedBox(height: 20)),

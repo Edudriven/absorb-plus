@@ -245,8 +245,7 @@ mixin _CoreMixin on ChangeNotifier, _StateMixin {
   }
 
   bool isPodcastSubscribed(String podcastId) =>
-      _subscribedPodcasts.contains(podcastId) ||
-      (backend.isDirectCloud && PodcastFeedService.instance.isSubscribed(podcastId));
+      _subscribedPodcasts.contains(podcastId);
 
   Future<void> subscribePodcast(String podcastId) async {
     _subscribedPodcasts.add(podcastId);
@@ -474,6 +473,11 @@ mixin _CoreMixin on ChangeNotifier, _StateMixin {
       _errorMessage = null;
       _isLoading = false;
       return;
+    }
+    if (PodcastFeedService.instance.shows.isEmpty) {
+      unawaited(PodcastFeedService.instance.loadSubscribedShows().then((_) {
+        if (PodcastFeedService.instance.shows.isNotEmpty) notifyListeners();
+      }));
     }
     final isPodcast = isPodcastLibrary;
     final allDownloads = DownloadService().downloadedItems;

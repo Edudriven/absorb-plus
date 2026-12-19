@@ -933,6 +933,10 @@ class GDriveApiService extends ApiService
     return _rediscoveredBooksByLibrary[libraryId] ?? const [];
   }
 
+  static bool isBookInCachedLibrary(String libraryId, String itemId) {
+    return _cachedBooksByLibrary[libraryId]?.any((b) => b.id == itemId) ?? false;
+  }
+
   static Future<void> dismissRediscoveredBooks(String libraryId, [List<String>? bookIds]) async {
     if (bookIds == null) {
       _rediscoveredBooksByLibrary.remove(libraryId);
@@ -948,8 +952,48 @@ class GDriveApiService extends ApiService
     rediscoveredBooksNotifier.value = Map.from(_rediscoveredBooksByLibrary);
   }
 
+  /// Updates rediscovered removed books for a local device library so the
+  /// LibraryScreen pill offers to restore them just like cloud libraries.
+  static void setLocalRediscoveredBooks(
+    String libraryId,
+    List<Map<String, dynamic>> rawBooks,
+  ) {
+    if (rawBooks.isEmpty) {
+      _rediscoveredBooksByLibrary.remove(libraryId);
+    } else {
+      _rediscoveredBooksByLibrary[libraryId] = rawBooks
+          .map<GDriveBook>((b) {
+            final media = b['media'] as Map?;
+            final meta = media?['metadata'] as Map?;
+            return GDriveBook(
+              id: b['id'] as String? ?? '',
+              folderId: '',
+              rootFolderId: libraryId,
+              title: (meta?['title'] as String?) ?? 'Unknown',
+              author: (meta?['authorName'] as String?) ?? '',
+              tracks: const [],
+              addedAt: DateTime.now(),
+              isLocal: true,
+            );
+          })
+          .where((b) => b.id.isNotEmpty)
+          .toList();
+    }
+    rediscoveredBooksNotifier.value = Map.from(_rediscoveredBooksByLibrary);
+  }
+
   static Future<void> restoreRemovedBooks(String libraryId, List<String> bookIds) async {
     if (bookIds.isEmpty) return;
+    if (LocalLibraryService.isLocalLibrary(libraryId)) {
+      await LocalLibraryService.instance.restoreRemovedBooks(libraryId, bookIds);
+      final list = _rediscoveredBooksByLibrary[libraryId];
+      if (list != null) {
+        list.removeWhere((b) => bookIds.contains(b.id));
+        if (list.isEmpty) _rediscoveredBooksByLibrary.remove(libraryId);
+      }
+      rediscoveredBooksNotifier.value = Map.from(_rediscoveredBooksByLibrary);
+      return;
+    }
     final prefs = await SharedPreferences.getInstance();
     final toRestore = <GDriveBook>[];
     final list = _rediscoveredBooksByLibrary[libraryId] ?? [];
@@ -2891,7 +2935,9 @@ class GDriveApiService extends ApiService
     }
     final podShow = PodcastFeedService.instance.findShow(itemId);
     if (podShow != null && podShow.coverUrl.isNotEmpty) {
-      return podShow.coverUrl;
+      // Prefer the locally cached, resized cover when it exists.
+      return PodcastFeedService.instance.getCachedCoverPath(itemId) ??
+          podShow.coverUrl;
     }
     final (epShow, ep) = PodcastFeedService.instance.findEpisode(itemId);
     if (ep != null) {
@@ -2899,7 +2945,8 @@ class GDriveApiService extends ApiService
         return ep.coverUrl!;
       }
       if (epShow != null && epShow.coverUrl.isNotEmpty) {
-        return epShow.coverUrl;
+        return PodcastFeedService.instance.getCachedCoverPath(epShow.id) ??
+            epShow.coverUrl;
       }
     }
     for (final books in _cachedBooksByLibrary.values) {
@@ -4394,7 +4441,8 @@ class GDriveApiService extends ApiService
       return 200;
     }
     if (LocalLibraryService.isLocalItem(itemId)) {
-      final ok = await LocalLibraryService.instance.removeLocalBook(itemId);
+      final ok = await LocalLibraryService.instance
+          .removeLocalBook(itemId, deleteFiles: hard);
       return ok ? 200 : 404;
     }
     final ok = await removeBookLocally(itemId);
@@ -4775,8 +4823,14 @@ class GDriveApiService extends ApiService
   Future<int> deleteLibraryItems(List<String> itemIds, {bool hard = false}) async {
     int count = 0;
     for (final id in itemIds) {
+      if (PodcastFeedService.instance.isSubscribed(id)) {
+        await PodcastFeedService.instance.unsubscribe(id);
+        count++;
+        continue;
+      }
       if (LocalLibraryService.isLocalItem(id)) {
-        if (await LocalLibraryService.instance.removeLocalBook(id)) count++;
+        if (await LocalLibraryService.instance
+            .removeLocalBook(id, deleteFiles: hard)) count++;
       } else if (await removeBookLocally(id)) {
         count++;
       }
@@ -5052,6 +5106,9 @@ class GDriveApiService extends ApiService
   @override
   Future<bool> updateChapters(
       String itemId, List<Map<String, dynamic>> chapters) async {
+    if (LocalLibraryService.isLocalItem(itemId)) {
+      return LocalLibraryService.instance.updateLocalChapters(itemId, chapters);
+    }
     debugPrint(
         '[GDriveAPI] updateChapters for $itemId: ${chapters.length} chapters');
     try {
@@ -5152,6 +5209,9 @@ class GDriveApiService extends ApiService
 
   @override
   Future<Map<String, dynamic>?> getLibraryStats(String libraryId) async {
+    if (LocalLibraryService.isLocalLibrary(libraryId)) {
+      return LocalLibraryService.instance.getLibraryStats(libraryId);
+    }
     if (libraryId == PodcastFeedService.podcastLibraryId) {
       await PodcastFeedService.instance.loadSubscribedShows();
       final shows = PodcastFeedService.instance.shows;
@@ -6368,7 +6428,8 @@ class GDriveApiService extends ApiService
     if (libraryId == allLibrariesId) {
       return _loadOrScanAllLibraries();
     }
-    if (libraryId == PodcastFeedService.podcastLibraryId) {
+    if (libraryId == PodcastFeedService.podcastLibraryId ||
+        LocalLibraryService.isLocalLibrary(libraryId)) {
       return [];
     }
 

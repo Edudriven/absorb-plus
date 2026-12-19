@@ -7,6 +7,7 @@ import '../providers/library_provider.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_service.dart';
 import '../services/gdrive_api_service.dart';
+import '../services/local_library_service.dart';
 import '../services/mega/mega_api_service.dart';
 import '../services/onedrive/onedrive_api_service.dart';
 import '../services/scoped_prefs.dart';
@@ -22,6 +23,7 @@ import '../widgets/overlay_toast.dart';
 import '../l10n/app_localizations.dart';
 import '../utils/desktop_workspace.dart';
 import '../widgets/desktop_page_body.dart';
+import '../widgets/offline_status_icon.dart';
 import 'admin_users_screen.dart';
 import 'admin_upload_screen.dart';
 import 'admin_podcasts_screen.dart';
@@ -224,8 +226,14 @@ class _AdminScreenState extends State<AdminScreen> with WidgetsBindingObserver {
   // fills in when its numbers arrive.
   Future<void> _loadLibraryCounts(ApiService api) => Future.wait([
         for (final id in _libraryIds)
-          Future.wait([api.getLibraryStats(id), api.getIssueItemCount(id)])
-              .then((r) {
+          Future.wait([
+            LocalLibraryService.isLocalLibrary(id)
+                ? LocalLibraryService.instance.getLibraryStats(id)
+                : api.getLibraryStats(id),
+            LocalLibraryService.isLocalLibrary(id)
+                ? Future.value(0)
+                : api.getIssueItemCount(id),
+          ]).then((r) {
             if (!mounted) return;
             setState(() {
               final stats = r[0] as Map<String, dynamic>?;
@@ -947,6 +955,29 @@ class _AdminScreenState extends State<AdminScreen> with WidgetsBindingObserver {
                 ],
               ),
             ),
+            ValueListenableBuilder<bool>(
+              valueListenable: OfflineStatusIcon.showInTopbarNotifier,
+              builder: (_, visible, __) => SwitchListTile(
+                secondary: Icon(Icons.cloud_done_rounded, color: cs.error),
+                title: Text(
+                  'Show Connection Toggle in Top Bar',
+                  style: tt.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface,
+                  ),
+                ),
+                subtitle: Text(
+                  'Reveal the online/offline cloud toggle button in the top bar (hidden by default)',
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+                value: visible,
+                onChanged: (val) async {
+                  await OfflineStatusIcon.setShowInTopbar(val);
+                  if (mounted) setState(() {});
+                },
+              ),
+            ),
+            const Divider(height: 1, indent: 16, endIndent: 16),
             ListTile(
               leading: Icon(Icons.history_toggle_off_rounded, color: cs.error),
               title: Text(

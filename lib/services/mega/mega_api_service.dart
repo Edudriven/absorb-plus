@@ -1155,7 +1155,9 @@ class MegaApiService extends ApiService with DirectCloudApiMixin {
     }
     final podShow = PodcastFeedService.instance.findShow(itemId);
     if (podShow != null && podShow.coverUrl.isNotEmpty) {
-      return podShow.coverUrl;
+      // Prefer the locally cached, resized cover when it exists.
+      return PodcastFeedService.instance.getCachedCoverPath(itemId) ??
+          podShow.coverUrl;
     }
     final (epShow, ep) = PodcastFeedService.instance.findEpisode(itemId);
     if (ep != null) {
@@ -1163,7 +1165,8 @@ class MegaApiService extends ApiService with DirectCloudApiMixin {
         return ep.coverUrl!;
       }
       if (epShow != null && epShow.coverUrl.isNotEmpty) {
-        return epShow.coverUrl;
+        return PodcastFeedService.instance.getCachedCoverPath(epShow.id) ??
+            epShow.coverUrl;
       }
     }
 
@@ -1929,7 +1932,8 @@ class MegaApiService extends ApiService with DirectCloudApiMixin {
       return 200;
     }
     if (LocalLibraryService.isLocalItem(itemId)) {
-      final ok = await LocalLibraryService.instance.removeLocalBook(itemId);
+      final ok = await LocalLibraryService.instance
+          .removeLocalBook(itemId, deleteFiles: hard);
       return ok ? 200 : 404;
     }
     final ok = await removeBookLocally(itemId);

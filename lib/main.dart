@@ -64,6 +64,7 @@ import 'services/wording.dart';
 import 'utils/app_platform.dart';
 import 'screens/login_screen.dart';
 import 'screens/app_shell.dart';
+import 'screens/downloads_screen.dart';
 import 'widgets/auth_loading_screen.dart';
 
 import 'widgets/expressive.dart';
@@ -72,6 +73,14 @@ import 'widgets/setup_link_login.dart';
 import 'widgets/bookorbit_password_session.dart';
 import 'widgets/book_detail_sheet.dart';
 import 'services/app_icon_service.dart';
+import 'services/torrent_service.dart';
+import 'services/share_link_service.dart';
+import 'services/podcast_feed_service.dart';
+import 'models/podcast_models.dart';
+import 'widgets/episode_detail_sheet.dart';
+import 'widgets/podcast_preview_screen.dart';
+import 'widgets/torrent_preview_sheet.dart'
+    show showTorrentPreviewFromUri;
 
 /// Global notifier so any widget (e.g. settings) can change the theme instantly.
 final ValueNotifier<ThemeMode> themeNotifier = ValueNotifier(ThemeMode.dark);
@@ -862,6 +871,10 @@ class _AuthGateState extends State<AuthGate> {
   bool _handlingMediaImport = false;
   bool _servicesReady = false;
   bool _handlingSetupLink = false;
+  bool _shareLoadingDialogOpen = false;
+  Route<void>? _shareLoadingDialogRoute;
+  ({String value, bool isFile})? _pendingTorrentIntent;
+  bool _pendingOpenTorrents = false;
 
   @override
   void initState() {
@@ -910,6 +923,31 @@ class _AuthGateState extends State<AuthGate> {
         if (mounted) setState(() => _handlingMediaImport = false);
         if (_pendingMediaPath != null) _tryHandlePendingMedia();
       }
+    });
+  }
+
+  void _tryHandlePendingTorrentIntent() {
+    if (_servicesReady && _pendingOpenTorrents && mounted) {
+      _pendingOpenTorrents = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final nav = rootNavigatorKey.currentState;
+        nav?.push(MaterialPageRoute(
+            builder: (_) => const DownloadsScreen(initialTab: 1)));
+      });
+    }
+    final intent = _pendingTorrentIntent;
+    if (!_servicesReady || intent == null || !mounted) return;
+    _pendingTorrentIntent = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ctx = rootNavigatorKey.currentContext ?? context;
+      if (!ctx.mounted) return;
+      showTorrentPreviewFromUri(
+        ctx,
+        magnetOrPath: intent.value,
+        isFile: intent.isFile,
+      );
     });
   }
 
@@ -1109,6 +1147,23 @@ class _AuthGateState extends State<AuthGate> {
 
   void _queueSetupLink(Uri uri) {
     final path = uri.path.toLowerCase();
+    if (uri.scheme == 'magnet' ||
+        path.endsWith('.torrent') ||
+        uri.toString().toLowerCase().contains('.torrent')) {
+      return;
+    }
+    if (ShareLinkService.isWishlistShareUri(uri)) {
+      unawaited(_handleWishlistShare(uri));
+      return;
+    }
+    if (ShareLinkService.isPodcastShareUri(uri)) {
+      unawaited(_handlePodcastShare(uri));
+      return;
+    }
+    if (ShareLinkService.isEpisodeShareUri(uri)) {
+      unawaited(_handleEpisodeShare(uri));
+      return;
+    }
     if (path.endsWith('.absorb')) {
       if (uri.scheme == 'file') {
         unawaited(File.fromUri(uri).readAsString().then((text) {
@@ -1149,6 +1204,716 @@ class _AuthGateState extends State<AuthGate> {
     if (_pendingSetupLink == uri || _activeSetupLink == uri) return;
     _pendingSetupLink = uri;
     _tryHandleSetupLink();
+  }
+
+  /// Modal confirmation/info dialog for share-link flows. Toasts can vanish
+  /// behind sheets/navigators, so share outcomes are confirmed with an OK
+  /// dialog instead.
+  Future<void> _showShareInfoDialog(
+    BuildContext ctx, {
+    required String title,
+    required String message,
+    IconData icon = Icons.info_outline_rounded,
+  }) async {
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    final targetCtx = rootNavigatorKey.currentContext;
+    if (targetCtx == null || !targetCtx.mounted) return;
+    await showDialog<void>(
+      context: targetCtx,
+      builder: (dCtx) => AlertDialog(
+        icon: Icon(icon),
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Non-dismissible loading dialog for share-link handoffs. Decrypting a
+  /// link and fetching its RSS feed can take seconds with no visible change,
+  /// so the spinner dialog covers the whole transition instead of a toast.
+  Future<void> _showShareLoading(String label) async {
+    if (_shareLoadingDialogOpen) return;
+    var ctx = rootNavigatorKey.currentContext;
+    if (ctx == null) {
+      await WidgetsBinding.instance.endOfFrame;
+      ctx = rootNavigatorKey.currentContext;
+    }
+    if (ctx == null || !ctx.mounted) return;
+    _shareLoadingDialogOpen = true;
+    unawaited(showDialog<void>(
+      context: ctx,
+      barrierDismissible: false,
+      builder: (dCtx) {
+        _shareLoadingDialogRoute = ModalRoute.of(dCtx);
+        return PopScope(
+          canPop: false,
+          child: AlertDialog(
+            content: Row(
+              children: [
+                const AdaptiveSpinner(),
+                const SizedBox(width: 16),
+                Expanded(child: Text(label)),
+              ],
+            ),
+          ),
+        );
+      },
+    ).whenComplete(() {
+      _shareLoadingDialogOpen = false;
+      _shareLoadingDialogRoute = null;
+    }));
+  }
+
+  /// Closes the share spinner only when this state still owns it, and only
+  /// that dialog: removing the tracked route (rather than a blind pop) keeps
+  /// any screen pushed while the spinner was open intact.
+  void _hideShareLoading() {
+    if (!_shareLoadingDialogOpen) return;
+    _shareLoadingDialogOpen = false;
+    final route = _shareLoadingDialogRoute;
+    _shareLoadingDialogRoute = null;
+    if (route != null) {
+      try {
+        route.navigator?.removeRoute(route);
+      } catch (_) {}
+      return;
+    }
+    final nav = rootNavigatorKey.currentState;
+    if (nav != null && nav.canPop()) nav.pop();
+  }
+
+  /// A shared wishlist link from another Absorb+ user: decrypt it, add the
+  /// item to the local wishlist, then land on the torrent wishlist tab.
+  /// The spinner covers decrypting, the wishlist write and the Downloads
+  /// navigation; the outcome then lands in an OK dialog.
+  Future<void> _handleWishlistShare(Uri uri) async {
+    await _showShareLoading('Opening shared wishlist...');
+    try {
+      TorrentWishlistItem? item;
+      try {
+        item = await ShareLinkService.parseWishlistUri(uri);
+      } catch (_) {
+        item = null;
+      }
+      if (item == null) {
+        _hideShareLoading();
+        if (mounted) {
+          await _showShareInfoDialog(
+            rootNavigatorKey.currentContext ?? context,
+            title: 'Shared Wishlist',
+            message: 'Could not read the shared wishlist item.',
+            icon: Icons.error_outline_rounded,
+          );
+        }
+        return;
+      }
+      await TorrentService.instance.init();
+      final added = await TorrentService.instance.addWishlist(item);
+      if (!mounted) return;
+      final ctx = rootNavigatorKey.currentContext ?? context;
+      rootNavigatorKey.currentState?.push(MaterialPageRoute(
+        builder: (_) =>
+            const DownloadsScreen(initialTab: 1, initialTorrentSubTab: 2),
+      ));
+      _hideShareLoading();
+      if (ctx.mounted) {
+        await _showShareInfoDialog(
+          ctx,
+          title: 'Wishlist',
+          message: added
+              ? 'Added "${item.title}" to your Wishlist.'
+              : '"${item.title}" is already in your Wishlist.',
+          icon: added
+              ? Icons.playlist_add_check_rounded
+              : Icons.check_circle_outline_rounded,
+        );
+      }
+    } finally {
+      _hideShareLoading();
+    }
+  }
+
+  /// A shared podcast link from another Absorb+ user: decrypt it and
+  /// show a preview dialog so the user can choose whether to subscribe
+  /// (honoring any existing subscription without overwriting episodes).
+  /// The spinner covers decrypting, subscription loading and the RSS fetch
+  /// behind the preview dialog, and again the subscribe step itself.
+  Future<void> _handlePodcastShare(Uri uri) async {
+    await _showShareLoading('Opening shared podcast...');
+    try {
+      Map<String, String>? parsed;
+      try {
+        parsed = await ShareLinkService.parsePodcastUri(uri);
+      } catch (_) {
+        parsed = null;
+      }
+      if (parsed == null) {
+        _hideShareLoading();
+        if (mounted) {
+          await _showShareInfoDialog(
+            rootNavigatorKey.currentContext ?? context,
+            title: 'Shared Podcast',
+            message: 'Could not read the shared podcast link.',
+            icon: Icons.error_outline_rounded,
+          );
+        }
+        return;
+      }
+      final title = parsed['title'] ?? '';
+      final feedUrl = parsed['feedUrl'] ?? '';
+      final author = parsed['author'] ?? '';
+      final coverUrl = parsed['coverUrl'] ?? '';
+
+      await PodcastFeedService.instance.loadSubscribedShows();
+      final showId = PodcastFeedService.deterministicShowUuid(feedUrl);
+      final existing = PodcastFeedService.instance.shows
+          .where((s) =>
+              s.feedUrl.toLowerCase() == feedUrl.toLowerCase() ||
+              s.id == showId ||
+              s.id == 'pod_${feedUrl.hashCode.abs()}')
+          .firstOrNull;
+
+      if (!mounted) return;
+      final ctx = rootNavigatorKey.currentContext ?? context;
+      if (!ctx.mounted) return;
+
+      // Landing helper shared by the already-subscribed and post-subscribe
+      // paths: select the Podcast library, drop every pushed route/sheet,
+      // then surface the Podcast library tab before anything is shown on it.
+      Future<void> landOnPodcastLibrary() async {
+        if (!mounted) return;
+        final lib = context.read<LibraryProvider>();
+        final podLib = lib.libraries
+            .where((l) =>
+                l['mediaType'] == 'podcast' ||
+                l['id'] == PodcastFeedService.podcastLibraryId)
+            .firstOrNull;
+        if (podLib != null) {
+          await lib.selectLibrary(podLib['id'] as String);
+        }
+        rootNavigatorKey.currentState?.popUntil((r) => r.isFirst);
+        await AppShell.goToLibraryGlobal();
+      }
+
+      if (existing != null) {
+        await landOnPodcastLibrary();
+        _hideShareLoading();
+        await _showShareInfoDialog(
+          ctx,
+          title: 'Podcast',
+          message: 'Already subscribed to "${existing.title}".',
+          icon: Icons.check_circle_outline_rounded,
+        );
+        return;
+      }
+
+      // Fetch the feed up front (spinner stays visible for the whole RSS
+      // fetch) so the dialog renders with real episode counts and details.
+      final fetched = await PodcastFeedService.instance
+          .fetchAndParseRss(feedUrl)
+          .timeout(const Duration(seconds: 10), onTimeout: () => null);
+      _hideShareLoading();
+
+      final showTitle =
+          (fetched?.title.isNotEmpty ?? false) ? fetched!.title : title;
+      final showAuthor =
+          (fetched?.author.isNotEmpty ?? false) ? fetched!.author : author;
+      final showCover = (fetched?.coverUrl.isNotEmpty ?? false)
+          ? fetched!.coverUrl
+          : coverUrl;
+      final epCount = fetched?.episodes.length;
+      final fallbackShow = PodcastFeedShow(
+        id: showId,
+        title: showTitle,
+        author: showAuthor,
+        description: fetched?.description ?? '',
+        coverUrl: showCover,
+        feedUrl: feedUrl,
+        subscribedAt: DateTime.now(),
+        episodes: fetched?.episodes ?? const [],
+      );
+
+      final shouldSubscribe = await showDialog<PodcastFeedShow?>(
+        context: ctx,
+        builder: (dCtx) {
+          final cs = Theme.of(dCtx).colorScheme;
+          final tt = Theme.of(dCtx).textTheme;
+          return AlertDialog(
+            title: const Text('Shared Podcast'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Tappable header: let the receiver browse the full podcast
+                // (episodes, description, subscribe) in a full-screen
+                // preview before deciding whether to subscribe here.
+                InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: () => Navigator.push(
+                    ctx,
+                    MaterialPageRoute<void>(
+                      builder: (_) => PodcastPreviewScreen(
+                        rssMode: true,
+                        podcast: {
+                          'title': showTitle,
+                          'author': showAuthor,
+                          'feedUrl': feedUrl,
+                          'cover': showCover,
+                        },
+                        onSubscribed: () async {
+                          // The preview pops itself after subscribing; pop
+                          // this dialog on the next frame, then land on the
+                          // podcast library with a confirmation.
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            Navigator.of(ctx).pop();
+                          });
+                          await _showShareLoading('Subscribing...');
+                          try {
+                            final lib = context.read<LibraryProvider>();
+                            lib.bumpContentVersion();
+                            await lib.loadLibraries();
+                            lib.bumpBooksRevision();
+                            await landOnPodcastLibrary();
+                          } finally {
+                            _hideShareLoading();
+                          }
+                          if (ctx.mounted) {
+                            await _showShareInfoDialog(
+                              ctx,
+                              title: 'Podcast',
+                              message: 'Subscribed to "$showTitle".',
+                              icon: Icons.check_circle_outline_rounded,
+                            );
+                          }
+                        },
+                      ),
+                    ),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(10),
+                              child: showCover.isNotEmpty
+                                  ? Image.network(
+                                      showCover,
+                                      width: 56,
+                                      height: 56,
+                                      fit: BoxFit.cover,
+                                      errorBuilder: (_, __, ___) => Icon(
+                                        Icons.podcasts_rounded,
+                                        size: 40,
+                                        color: cs.primary,
+                                      ),
+                                    )
+                                  : Icon(
+                                      Icons.podcasts_rounded,
+                                      size: 40,
+                                      color: cs.primary,
+                                    ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    showTitle,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: tt.titleSmall?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  if (showAuthor.isNotEmpty)
+                                    Text(
+                                      showAuthor,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: tt.bodySmall?.copyWith(
+                                        color: cs.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  if (epCount != null)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 4),
+                                      child: Text(
+                                        '$epCount episode${epCount == 1 ? '' : 's'}',
+                                        style: tt.labelSmall?.copyWith(
+                                          color: cs.primary,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          'Tap to view episodes ›',
+                          style: tt.labelSmall?.copyWith(color: cs.primary),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                if ((fetched?.description ?? '').isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    fetched!.description.replaceAll(RegExp(r'<[^>]*>'), '').trim(),
+                    maxLines: 4,
+                    overflow: TextOverflow.ellipsis,
+                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dCtx),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dCtx, fetched ?? fallbackShow),
+                child: const Text('Subscribe'),
+              ),
+            ],
+          );
+        },
+      );
+
+      if (shouldSubscribe == null || !mounted) return;
+      await _showShareLoading('Subscribing...');
+      try {
+        await PodcastFeedService.instance.subscribe(shouldSubscribe);
+        final lib = context.read<LibraryProvider>();
+        lib.bumpContentVersion();
+        await lib.loadLibraries();
+        lib.bumpBooksRevision();
+        await landOnPodcastLibrary();
+      } finally {
+        _hideShareLoading();
+      }
+      if (ctx.mounted) {
+        await _showShareInfoDialog(
+          ctx,
+          title: 'Podcast',
+          message: 'Subscribed to "${shouldSubscribe.title}".',
+          icon: Icons.check_circle_outline_rounded,
+        );
+      }
+    } finally {
+      _hideShareLoading();
+    }
+  }
+
+  /// A shared episode link from another Absorb+ user: decrypt it, resolve the
+  /// podcast (subscribed or fetched live from its RSS feed), and open the
+  /// shared episode's detail sheet directly, optionally subscribing first.
+  /// The spinner covers decrypting, subscription loading, any RSS fetch and
+  /// the subscribe step, so the handoff never looks dead to the receiver.
+  Future<void> _handleEpisodeShare(Uri uri) async {
+    await _showShareLoading('Opening shared episode...');
+    try {
+      Map<String, String>? parsed;
+      try {
+        parsed = await ShareLinkService.parseEpisodeUri(uri);
+      } catch (_) {
+        parsed = null;
+      }
+      if (parsed == null) {
+        _hideShareLoading();
+        if (mounted) {
+          await _showShareInfoDialog(
+            rootNavigatorKey.currentContext ?? context,
+            title: 'Shared Episode',
+            message: 'Could not read the shared episode link.',
+            icon: Icons.error_outline_rounded,
+          );
+        }
+        return;
+      }
+      final feedUrl = parsed['feedUrl'] ?? '';
+      final episodeTitle = parsed['episodeTitle'] ?? '';
+      final podcastTitle =
+          (parsed['podcastTitle'] ?? '').isNotEmpty ? parsed['podcastTitle']! : 'Podcast';
+      final author = parsed['author'] ?? '';
+      final coverUrl = parsed['coverUrl'] ?? '';
+      final episodeGuid = parsed['episodeGuid'] ?? '';
+      final audioUrl = parsed['audioUrl'] ?? '';
+
+      await PodcastFeedService.instance.loadSubscribedShows();
+      final showId = PodcastFeedService.deterministicShowUuid(feedUrl);
+      final existing = PodcastFeedService.instance.shows
+          .where((s) =>
+              s.feedUrl.toLowerCase() == feedUrl.toLowerCase() ||
+              s.id == showId ||
+              s.id == 'pod_${feedUrl.hashCode.abs()}')
+          .firstOrNull;
+
+      // Finds the shared episode inside a parsed/subscribed show: by RSS guid,
+      // then enclosure audio URL, then normalized title, falling back to the
+      // newest episode when nothing matches.
+      PodcastFeedEpisode? matchEpisode(PodcastFeedShow show) {
+        final eps = show.episodes;
+        if (eps.isEmpty) return null;
+        final guid = episodeGuid.trim();
+        if (guid.isNotEmpty) {
+          final byGuid = eps
+              .where((e) =>
+                  e.id == guid ||
+                  e.id == 'ep_${guid.hashCode.abs()}')
+              .firstOrNull;
+          if (byGuid != null) return byGuid;
+        }
+        final url = audioUrl.trim();
+        if (url.isNotEmpty) {
+          final byUrl = eps
+              .where((e) => e.enclosureUrl.trim() == url)
+              .firstOrNull;
+          if (byUrl != null) return byUrl;
+        }
+        String norm(String s) => s
+            .toLowerCase()
+            .replaceAll(RegExp(r'[^\w\s]'), '')
+            .replaceAll(RegExp(r'\s+'), ' ')
+            .trim();
+        if (episodeTitle.trim().isNotEmpty) {
+          final byTitle = eps
+              .where((e) => norm(e.title) == norm(episodeTitle))
+              .firstOrNull;
+          if (byTitle != null) return byTitle;
+        }
+        return eps.first;
+      }
+
+      // Show-level fallback built purely from the encrypted share payload, so
+      // the shared episode can still be opened even if episodes aren't cached.
+      final fallbackEpisode = PodcastFeedEpisode(
+        id: episodeGuid.trim().isNotEmpty
+            ? episodeGuid.trim()
+            : 'ep_${episodeTitle.hashCode.abs()}',
+        podcastId: showId,
+        title: episodeTitle.isNotEmpty ? episodeTitle : 'Episode',
+        description: '',
+        pubDate: DateTime.now(),
+        duration: 0,
+        enclosureUrl: audioUrl,
+      );
+
+      if (!mounted) return;
+      final ctx = rootNavigatorKey.currentContext ?? context;
+      if (!ctx.mounted) return;
+
+      // Same landing helper as the podcast share flow: end on the Podcast
+      // library tab with every pushed route/sheet dropped.
+      Future<void> landOnPodcastLibrary() async {
+        if (!mounted) return;
+        final lib = context.read<LibraryProvider>();
+        final podLib = lib.libraries
+            .where((l) =>
+                l['mediaType'] == 'podcast' ||
+                l['id'] == PodcastFeedService.podcastLibraryId)
+            .firstOrNull;
+        if (podLib != null) {
+          await lib.selectLibrary(podLib['id'] as String);
+        }
+        rootNavigatorKey.currentState?.popUntil((r) => r.isFirst);
+        await AppShell.goToLibraryGlobal();
+      }
+
+      Future<void> openEpisodeSheet(PodcastFeedShow show,
+          PodcastFeedEpisode episode) async {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          final rootCtx = rootNavigatorKey.currentContext;
+          if (rootCtx == null || !rootCtx.mounted) return;
+          EpisodeDetailSheet.show(
+            rootCtx,
+            show.toAbsItem(PodcastFeedService.podcastLibraryId),
+            episode.toAbsEpisode(show.id),
+          );
+        });
+      }
+
+      if (existing != null) {
+        var targetShow = existing;
+        if (targetShow.episodes.isEmpty && feedUrl.isNotEmpty) {
+          final refreshed = await PodcastFeedService.instance
+              .fetchAndParseRss(
+                feedUrl,
+                defaultTitle: existing.title,
+                defaultAuthor: existing.author,
+                defaultCover: existing.coverUrl,
+              )
+              .timeout(const Duration(seconds: 8), onTimeout: () => null);
+          if (refreshed != null && refreshed.episodes.isNotEmpty) {
+            targetShow = refreshed;
+          }
+        }
+        final matched = matchEpisode(targetShow) ?? fallbackEpisode;
+        await landOnPodcastLibrary();
+        _hideShareLoading();
+        await openEpisodeSheet(targetShow, matched);
+        return;
+      }
+
+      // Spinner stays visible through the RSS fetch so the receiver sees the
+      // shared episode's podcast details as soon as the dialog appears.
+      final fetched = await PodcastFeedService.instance
+          .fetchAndParseRss(
+            feedUrl,
+            defaultTitle: podcastTitle,
+            defaultAuthor: author.isNotEmpty ? author : null,
+            defaultCover: coverUrl.isNotEmpty ? coverUrl : null,
+          )
+          .timeout(const Duration(seconds: 10), onTimeout: () => null);
+      _hideShareLoading();
+      final fallbackShow = PodcastFeedShow(
+        id: showId,
+        title: (fetched?.title.isNotEmpty ?? false)
+            ? fetched!.title
+            : podcastTitle,
+        author: (fetched?.author.isNotEmpty ?? false)
+            ? fetched!.author
+            : author,
+        description: fetched?.description ?? '',
+        coverUrl: (fetched?.coverUrl.isNotEmpty ?? false)
+            ? fetched!.coverUrl
+            : coverUrl,
+        feedUrl: feedUrl,
+        subscribedAt: DateTime.now(),
+        episodes: fetched?.episodes ?? [fallbackEpisode],
+      );
+      final show = fetched ?? fallbackShow;
+      final matched = matchEpisode(show) ?? fallbackEpisode;
+
+      final action = await showDialog<String>(
+        context: ctx,
+        builder: (dCtx) {
+          final cs = Theme.of(dCtx).colorScheme;
+          final tt = Theme.of(dCtx).textTheme;
+          final showCover = show.coverUrl;
+          final description = (show.description)
+              .replaceAll(RegExp(r'<[^>]*>'), '')
+              .trim();
+          return AlertDialog(
+            title: const Text('Shared Episode'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: showCover.isNotEmpty
+                          ? Image.network(
+                              showCover,
+                              width: 56,
+                              height: 56,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => Icon(
+                                Icons.podcasts_rounded,
+                                size: 40,
+                                color: cs.primary,
+                              ),
+                            )
+                          : Icon(
+                              Icons.podcasts_rounded,
+                              size: 40,
+                              color: cs.primary,
+                            ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            show.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: tt.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            matched.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: tt.bodySmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                          if (fetched == null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Text(
+                                'Could not load the podcast feed.',
+                                style: tt.labelSmall?.copyWith(
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                if (description.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    description,
+                    maxLines: 4,
+                    overflow: TextOverflow.ellipsis,
+                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dCtx),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dCtx, 'subscribe'),
+                child: const Text('Subscribe & Listen'),
+              ),
+            ],
+          );
+        },
+      );
+
+      if (action == null || !mounted) return;
+      await _showShareLoading('Subscribing...');
+      try {
+        await PodcastFeedService.instance.subscribe(show);
+        final lib = context.read<LibraryProvider>();
+        lib.bumpContentVersion();
+        await lib.loadLibraries();
+        lib.bumpBooksRevision();
+        await landOnPodcastLibrary();
+      } finally {
+        _hideShareLoading();
+      }
+      await openEpisodeSheet(show, matched);
+    } finally {
+      _hideShareLoading();
+    }
   }
 
   void _tryHandleSetupLink() {
@@ -1345,6 +2110,40 @@ class _AuthGateState extends State<AuthGate> {
         debugPrint('[Init] DownloadService.init timed out or failed: $e');
       }
       debugPrint('[Init] DownloadService done (${sw.elapsedMilliseconds}ms)');
+
+      // TorrentService: non-critical, run in background so a stale
+      // MethodChannel (no native foreground service) doesn't block init.
+      unawaited((() async {
+        try {
+          debugPrint('[Init] TorrentService... (${sw.elapsedMilliseconds}ms)');
+          TorrentService.instance.onOpenTorrentsRequested = () {
+            _pendingOpenTorrents = true;
+            _tryHandlePendingTorrentIntent();
+          };
+          TorrentService.instance.onOpenTorrentUriRequested = (value, isFile) {
+            _pendingTorrentIntent = (value: value, isFile: isFile);
+            _tryHandlePendingTorrentIntent();
+          };
+          await TorrentService.instance
+              .init()
+              .timeout(const Duration(seconds: 5));
+          // Handle any pending magnet: / .torrent / openTorrents cold-start intent.
+          final intent =
+              await TorrentService.instance.getInitialTorrentIntent();
+          if (intent != null && intent['openTorrents'] == true) {
+            _pendingOpenTorrents = true;
+            _tryHandlePendingTorrentIntent();
+          } else if (intent != null && intent['value'] != null) {
+            final value = intent['value'] as String;
+            final isFile = intent['isFile'] as bool? ?? false;
+            debugPrint('[Init] TorrentService intent: $value isFile=$isFile');
+            _pendingTorrentIntent = (value: value, isFile: isFile);
+            _tryHandlePendingTorrentIntent();
+          }
+        } catch (e) {
+          debugPrint('[Init] TorrentService.init failed: $e');
+        }
+      })());
     }
 
     // Timeout guards against AudioService.init() hanging when Android killed
@@ -1371,7 +2170,7 @@ class _AuthGateState extends State<AuthGate> {
 
     // Non-critical: notification permission prompt does not gate any UI.
     if (!AppPlatform.lacksPhonePlugins && !AppPlatform.isTv) {
-      unawaited(Future(() async {
+      unawaited(Future<void>(() async {
         try {
           await Permission.notification.request();
         } catch (e) {
@@ -1382,7 +2181,7 @@ class _AuthGateState extends State<AuthGate> {
 
     // Non-critical: Chromecast discovery runs in the background.
     if (AppPlatform.isAndroid && !AppPlatform.isTv) {
-      unawaited(Future(() async {
+      unawaited(Future<void>(() async {
         try {
           await ChromecastService().init();
         } catch (e) {
@@ -1404,7 +2203,7 @@ class _AuthGateState extends State<AuthGate> {
       if (!AppPlatform.lacksPhonePlugins) unawaited(Future(() async { try { await EqualizerService().init(); } catch (_) {} }));
       await SleepTimerService().loadAutoSleepSettings();
       // Non-critical: settings sync can proceed in the background.
-      unawaited(Future(() async { try { await SettingsSyncService().startIfEnabled(); } catch (_) {} }));
+      unawaited(Future<void>(() async { try { await SettingsSyncService().startIfEnabled(); } catch (_) {} }));
       unawaited(SettingsSyncService().onAppForegrounded());
       if (AppPlatform.isAndroid && !AppPlatform.isTv) {
         // Pre-populate Android Auto browse tree in background.
@@ -1416,7 +2215,7 @@ class _AuthGateState extends State<AuthGate> {
       }
       if (AppPlatform.isMobile && !AppPlatform.isTv) {
         // Non-critical: homescreen widget setup does not block the UI.
-        unawaited(Future(() async { try { await HomeWidgetService().init(); } catch (_) {} }));
+        unawaited(Future<void>(() async { try { await HomeWidgetService().init(); } catch (_) {} }));
       }
       if (AppPlatform.isIOS) {
         // Siri requests wait on this; a Siri launch reaches it headless.
@@ -1437,6 +2236,7 @@ class _AuthGateState extends State<AuthGate> {
     _tryHandleSetupLink();
     _tryHandlePendingBackup();
     _tryHandlePendingMedia();
+    _tryHandlePendingTorrentIntent();
   }
 
   @override

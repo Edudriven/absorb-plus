@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../models/podcast_models.dart';
 import '../providers/library_provider.dart';
 import '../services/podcast_feed_service.dart';
+import '../widgets/podcast_preview_screen.dart';
 import 'overlay_toast.dart';
 
 /// Shows the search & subscribe bottom sheet for online RSS podcasts.
@@ -285,11 +286,34 @@ class _PodcastSearchSheetBodyState extends State<_PodcastSearchSheetBody> {
 
                   return ListTile(
                     contentPadding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
+                    onTap: () {
+                      // Open full preview screen for this RSS podcast.
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => PodcastPreviewScreen(
+                            rssMode: true,
+                            podcast: {
+                              'title': item.title,
+                              'author': item.author,
+                              'feedUrl': item.feedUrl,
+                              'cover': item.coverUrl,
+                              'genres': item.genres,
+                            },
+                            onSubscribed: () {
+                              // Refresh search results so the "Subscribed"
+                              // badge appears on the tile we just came back to.
+                              if (mounted) setState(() {});
+                            },
+                          ),
+                        ),
+                      );
+                    },
                     leading: ClipRRect(
                       borderRadius: BorderRadius.circular(10),
                       child: item.coverUrl.isNotEmpty
                           ? Image.network(
                               item.coverUrl,
+                              cacheWidth: 600,
                               width: 52,
                               height: 52,
                               fit: BoxFit.cover,

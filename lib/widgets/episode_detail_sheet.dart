@@ -12,6 +12,8 @@ import '../services/audio_player_service.dart';
 import '../services/download_service.dart';
 import '../services/progress_sync_service.dart';
 import '../services/chromecast_service.dart';
+import '../services/share_link_service.dart';
+import '../services/podcast_feed_service.dart';
 import '../providers/auth_provider.dart';
 import 'card_buttons.dart';
 import 'html_description.dart';
@@ -524,9 +526,11 @@ class _EpisodeDetailSheetState extends State<EpisodeDetailSheet> {
       if (coverUrl != null)
         Positioned.fill(
           child: RepaintBoundary(
-            child: CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, 
+            child: CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet,
               imageUrl: coverUrl, fit: BoxFit.cover,
               httpHeaders: lib.mediaHeaders,
+              memCacheWidth: 600,
+              maxWidthDiskCache: 800,
               imageBuilder: (_, p) => ImageFiltered(
                 imageFilter: ImageFilter.blur(sigmaX: 50, sigmaY: 50, tileMode: TileMode.decal),
                 child: Image(image: p, fit: BoxFit.cover)),
@@ -718,6 +722,13 @@ class _EpisodeDetailSheetState extends State<EpisodeDetailSheet> {
                 addedToast: Wording.of(context).addedToAbsorbing);
           }
         }),
+      ActionPillData(
+        icon: Icons.share_rounded,
+        label: 'Share episode',
+        onTap: () async {
+          dismiss();
+          await _shareEpisodeLink();
+        }),
       if (!lib.isOffline)
         ActionPillData(icon: Icons.playlist_add_rounded, label: l.addToPlaylist,
           onTap: () {
@@ -760,6 +771,114 @@ class _EpisodeDetailSheetState extends State<EpisodeDetailSheet> {
             }
           }),
     ];
+  }
+
+  /// Shares this episode as an encrypted `absorb://episode` link. Only
+  /// episodes that belong to a podcast with a public RSS feed URL can be
+  /// shared (server-only ABS podcasts without a feed have nothing to point
+  /// the receiver at).
+  Future<void> _shareEpisodeLink() async {
+    final ctx = rootNavigatorKey.currentContext ?? context;
+    if (context.read<LibraryProvider>().isOffline) {
+      await ShareLinkService.showShareErrorDialog(
+        ctx,
+        title: 'Share episode',
+        message: ShareLinkService.offlineMessage,
+      );
+      return;
+    }
+    final media = widget.podcastItem['media'] as Map<String, dynamic>? ?? {};
+    final metadata = media['metadata'] as Map<String, dynamic>? ?? {};
+
+    final itemId = _itemId;
+    final rssShow = itemId.isEmpty
+        ? null
+        : PodcastFeedService.instance.shows
+            .where((s) => s.id == itemId)
+            .firstOrNull;
+
+    var feedUrl = (metadata['feedUrl'] as String? ?? '').trim();
+    if (feedUrl.isEmpty) {
+      feedUrl = (widget.podcastItem['feedUrl'] as String? ?? '').trim();
+    }
+    if (feedUrl.isEmpty) feedUrl = rssShow?.feedUrl ?? '';
+
+    if (feedUrl.isEmpty) {
+      _showShareInfoDialog(
+        ctx,
+        'Share episode',
+        'Only public RSS podcast episodes can be shared. '
+        'This episode belongs to a podcast without a public feed URL.',
+        icon: Icons.error_outline_rounded,
+      );
+      return;
+    }
+
+    final podcastTitle = _showTitle.isNotEmpty
+        ? _showTitle
+        : (rssShow?.title.isNotEmpty ?? false)
+            ? rssShow!.title
+            : 'Podcast';
+    final author = ((metadata['author'] ?? metadata['authorName'])
+            as String? ?? '')
+        .trim();
+    final coverUrl = ((media['coverPath'] as String? ?? '')).trim().isNotEmpty
+        ? (media['coverPath'] as String).trim()
+        : (rssShow?.coverUrl ?? '');
+
+    final enclosure = widget.episode['enclosure'] as Map<String, dynamic>?;
+    final audioFile = widget.episode['audioFile'] as Map<String, dynamic>?;
+    final audioTrack = widget.episode['audioTrack'] as Map<String, dynamic>?;
+    final audioUrl = ((enclosure?['url'] ??
+            audioFile?['contentUrl'] ??
+            audioTrack?['contentUrl'] ??
+            audioFile?['metadata']?['path']) as String? ?? '')
+        .trim();
+
+    final ok = await ShareLinkService.shareEpisode(
+      podcastTitle: podcastTitle,
+      feedUrl: feedUrl,
+      episodeTitle: _episodeTitle,
+      episodeGuid: _episodeId,
+      audioUrl: audioUrl,
+      author: author.isNotEmpty
+          ? author
+          : (rssShow?.author.isNotEmpty ?? false)
+              ? rssShow!.author
+              : '',
+      coverUrl: coverUrl,
+    );
+    if (!ok && ctx.mounted) {
+      _showShareInfoDialog(
+        ctx,
+        'Share episode',
+        ShareLinkService.lastErrorMessage ??
+            'Could not create the share link. Check your connection and try again.',
+        icon: Icons.error_outline_rounded,
+      );
+    }
+  }
+
+  void _showShareInfoDialog(
+    BuildContext ctx,
+    String title,
+    String message, {
+    IconData icon = Icons.info_outline_rounded,
+  }) {
+    showDialog<void>(
+      context: ctx,
+      builder: (dCtx) => AlertDialog(
+        icon: Icon(icon),
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _showMoreSheet(BuildContext context, LibraryProvider lib, String dlKey, double progress, bool isFinished) {

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -192,13 +193,13 @@ class BookCard extends StatelessWidget {
     }
   }
 
-  /// Long-press shortcut to the quick-actions sheet (podcasts skipped — they
-  /// keep the normal open-details behaviour).
+  /// Long-press shortcut to the quick-actions sheet (podcasts: actions sheet
+  /// for show cards, quick episode sheet for episode cards).
   void _onLongPress(BuildContext context) {
     final itemId = item['id'] as String?;
     if (itemId == null) return;
     if (context.read<LibraryProvider>().isPodcastLibrary) {
-      // Episode card -> episode quick sheet; show cover -> keep current behaviour.
+      // Episode card -> episode quick sheet; show cover -> podcast actions sheet.
       final episode = item['recentEpisode'] as Map<String, dynamic>?;
       if (episode != null) {
         EpisodeDetailSheet.showQuick(
@@ -208,7 +209,7 @@ class BookCard extends StatelessWidget {
           sourcePlaylistId: sourcePlaylistId,
         );
       } else {
-        _navigateToDetail(context);
+        unawaited(showPodcastActionsSheet(context, item));
       }
       return;
     }

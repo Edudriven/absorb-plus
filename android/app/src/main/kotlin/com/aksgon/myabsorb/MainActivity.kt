@@ -20,6 +20,8 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
+import android.os.storage.StorageManager
+import android.app.usage.StorageStatsManager
 
 import android.util.Log
 import android.view.KeyEvent
@@ -45,6 +47,16 @@ class MainActivity : AudioServiceActivity() {
     private var volumeKeysChannel: MethodChannel? = null
     private var watchVolumeKeys = false
 
+    // Torrent engine bridge — exposes MethodChannel + EventChannel to Flutter.
+    private var torrentBridge: TorrentBridge? = null
+
+    // Pending magnet URI or .torrent path received via intent before Flutter
+    // was ready to handle it.  Flutter polls for it on startup.
+    private var pendingTorrentIntent: String? = null
+    private var pendingTorrentIntentIsFile: Boolean = false
+    private var pendingOpenTorrents: Boolean = false
+    private var torrentIntentChannel: MethodChannel? = null
+    private var isEngineDetached: Boolean = false
     // The band EQ, bass boost and loudness run inside the player's audio sink
     // (EqAudioProcessor, GainAudioProcessor), not as session effects, so they
     // survive the activity and work on phones whose effect stack is broken.
@@ -123,6 +135,7 @@ class MainActivity : AudioServiceActivity() {
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        isEngineDetached = false
         super.configureFlutterEngine(flutterEngine)
 
         pipChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.barnabas.absorb/tv_pip").also {
@@ -275,9 +288,16 @@ class MainActivity : AudioServiceActivity() {
                     "getDeviceStorage" -> {
                         try {
                             val stat = StatFs(Environment.getDataDirectory().path)
+                            val free = stat.availableBytes
+                            val total = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                val ssm = getSystemService(Context.STORAGE_STATS_SERVICE) as StorageStatsManager
+                                ssm.getTotalBytes(StorageManager.UUID_DEFAULT)
+                            } else {
+                                stat.totalBytes
+                            }
                             result.success(mapOf(
-                                "totalBytes" to stat.totalBytes,
-                                "availableBytes" to stat.availableBytes
+                                "totalBytes" to total,
+                                "availableBytes" to free
                             ))
                         } catch (e: Exception) {
                             result.error("STORAGE_ERROR", e.message, null)
@@ -365,6 +385,99 @@ class MainActivity : AudioServiceActivity() {
         // GMS-backed channels (cast foreground service, wear bridges).
         // Resolves to the real impl in github/playstore, no-op in fdroid.
         PlatformIntegration.registerChannels(this, flutterEngine)
+
+        // Torrent engine — MethodChannel + EventChannel, backed by
+        // TorrentForegroundService (libtorrent4j).
+        torrentBridge = TorrentBridge(applicationContext).also { bridge ->
+            bridge.register(flutterEngine.dartExecutor.binaryMessenger)
+            // Deliver a magnet or .torrent file carried in the launch intent.
+            dispatchTorrentIntent(intent, bridge)
+        }
+
+        // A secondary helper channel on the same "torrents" namespace lets
+        // Flutter retrieve a magnet/torrent-file intent that arrived before
+        // the EventChannel listener was attached.
+        torrentIntentChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.aksgon.myabsorb/torrent_intent"
+        ).also { ch ->
+            ch.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "getInitialTorrentIntent" -> {
+                        val pending = pendingTorrentIntent
+                        if (pending != null) {
+                            pendingTorrentIntent = null
+                            result.success(mapOf(
+                                "value"  to pending,
+                                "isFile" to pendingTorrentIntentIsFile
+                            ))
+                        } else if (pendingOpenTorrents) {
+                            pendingOpenTorrents = false
+                            result.success(mapOf("openTorrents" to true))
+                        } else {
+                            result.success(null)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+            if (flutterEngine.dartExecutor.isExecutingDart && pendingTorrentIntent != null) {
+                val value = pendingTorrentIntent
+                val isFile = pendingTorrentIntentIsFile
+                pendingTorrentIntent = null
+                ch.invokeMethod(
+                    "openTorrentUri",
+                    mapOf("value" to value, "isFile" to isFile),
+                )
+            }
+        }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.aksgon.myabsorb/share_crypto"
+        ).setMethodCallHandler { call, result ->
+            try {
+                val secret = call.argument<String>("secret") ?: ""
+                val data = call.argument<ByteArray>("data") ?: ByteArray(0)
+                val keyBytes = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(secret.toByteArray(Charsets.UTF_8))
+                val keySpec = javax.crypto.spec.SecretKeySpec(keyBytes, "AES")
+                when (call.method) {
+                    "encrypt" -> {
+                        val iv = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+                        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                        cipher.init(
+                            javax.crypto.Cipher.ENCRYPT_MODE,
+                            keySpec,
+                            javax.crypto.spec.GCMParameterSpec(128, iv),
+                        )
+                        val encrypted = cipher.doFinal(data)
+                        val combined = ByteArray(12 + encrypted.size)
+                        System.arraycopy(iv, 0, combined, 0, 12)
+                        System.arraycopy(encrypted, 0, combined, 12, encrypted.size)
+                        result.success(combined)
+                    }
+                    "decrypt" -> {
+                        if (data.size < 13) {
+                            result.success(null)
+                            return@setMethodCallHandler
+                        }
+                        val iv = data.copyOfRange(0, 12)
+                        val encrypted = data.copyOfRange(12, data.size)
+                        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                        cipher.init(
+                            javax.crypto.Cipher.DECRYPT_MODE,
+                            keySpec,
+                            javax.crypto.spec.GCMParameterSpec(128, iv),
+                        )
+                        result.success(cipher.doFinal(encrypted))
+                    }
+                    else -> result.notImplemented()
+                }
+            } catch (e: Exception) {
+                result.error("CRYPTO_ERROR", e.message, null)
+            }
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -665,6 +778,19 @@ class MainActivity : AudioServiceActivity() {
         return am.isBluetoothA2dpOn || am.isBluetoothScoOn
     }
 
+    override fun detachFromFlutterEngine() {
+        isEngineDetached = true
+        super.detachFromFlutterEngine()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (isEngineDetached) {
+            Log.w(TAG, "FlutterEngine was detached (evicted by another activity); recreating")
+            recreate()
+        }
+    }
+
     // Discard media search intents from Google Assistant / Android Auto so the
     // voice query text doesn't leak into the app's search field.
     override fun onNewIntent(intent: Intent) {
@@ -682,6 +808,16 @@ class MainActivity : AudioServiceActivity() {
         // tap that actually opened the app this time.
         setIntent(intent)
         super.onNewIntent(intent)
+        if (isEngineDetached) {
+            Log.w(TAG, "onNewIntent on detached activity; recreating with new intent")
+            recreate()
+            return
+        }
+        if (intent.getBooleanExtra("open_torrents", false)) {
+            intent.removeExtra("open_torrents")
+            torrentIntentChannel?.invokeMethod("openTorrents", null)
+            return
+        }
         val backupContent = readBackupIntentContent(intent)
         if (backupContent != null) {
             intent.data = null
@@ -689,6 +825,21 @@ class MainActivity : AudioServiceActivity() {
         } else {
             val uri = intent.data
             if (intent.action == Intent.ACTION_VIEW && uri != null) {
+                // Try torrent/magnet intent first; fall through to media file if not.
+                val bridge = torrentBridge
+                if (bridge != null && dispatchTorrentIntent(intent, bridge)) {
+                    val value = pendingTorrentIntent
+                    val isFile = pendingTorrentIntentIsFile
+                    if (value != null) {
+                        torrentIntentChannel?.invokeMethod(
+                            "openTorrentUri",
+                            mapOf("value" to value, "isFile" to isFile)
+                        )
+                        pendingTorrentIntent = null
+                    }
+                    intent.data = null
+                    return
+                }
                 val intentCopy = Intent(intent)
                 intent.data = null
                 Thread {
@@ -724,12 +875,25 @@ class MainActivity : AudioServiceActivity() {
         }
         val baseName = displayName.substringAfterLast('/').substringAfterLast(':').trim()
         val mime = (contentResolver.getType(uri) ?: "").lowercase()
+        val lower = baseName.lowercase()
         val ext = when {
-            baseName.lowercase().endsWith(".mp3") || mime == "audio/mpeg" -> ".mp3"
-            baseName.lowercase().endsWith(".m4a") -> ".m4a"
-            baseName.lowercase().endsWith(".m4b") || mime == "audio/x-m4b" -> ".m4b"
-            baseName.lowercase().endsWith(".epub") || mime == "application/epub+zip" -> ".epub"
-            mime == "audio/mp4" -> ".m4a"
+            lower.endsWith(".mp3") || mime == "audio/mpeg" -> ".mp3"
+            lower.endsWith(".m4a") || mime == "audio/mp4" || mime == "audio/x-m4a" -> ".m4a"
+            lower.endsWith(".m4b") || mime == "audio/x-m4b" -> ".m4b"
+            lower.endsWith(".aac") || mime == "audio/aac" -> ".aac"
+            lower.endsWith(".flac") || mime == "audio/flac" -> ".flac"
+            lower.endsWith(".opus") || mime == "audio/opus" -> ".opus"
+            lower.endsWith(".ogg") || mime == "audio/ogg" -> ".ogg"
+            lower.endsWith(".wav") || mime == "audio/wav" || mime == "audio/x-wav" -> ".wav"
+            lower.endsWith(".wma") || mime == "audio/x-ms-wma" -> ".wma"
+            lower.endsWith(".epub") || mime == "application/epub+zip" -> ".epub"
+            lower.endsWith(".pdf") || mime == "application/pdf" -> ".pdf"
+            lower.endsWith(".cbz") || mime == "application/vnd.comicbook+zip" -> ".cbz"
+            lower.endsWith(".mobi") || mime == "application/x-mobipocket-ebook" -> ".mobi"
+            lower.endsWith(".azw3") -> ".azw3"
+            lower.endsWith(".azw") -> ".azw"
+            lower.endsWith(".fb2") -> ".fb2"
+            lower.endsWith(".kepub") -> ".kepub"
             else -> return null
         }
         val cleanName = (if (baseName.isEmpty()) "imported_${System.currentTimeMillis()}$ext" else baseName)
@@ -795,7 +959,39 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onDestroy() {
         releaseEffects()
+        torrentBridge?.unregister()
+        torrentBridge = null
         super.onDestroy()
+    }
+
+    /**
+     * Delivers a magnet: or .torrent intent to the Flutter side via the torrent
+     * bridge's EventChannel.  Returns true if the intent was consumed.
+     */
+    private fun dispatchTorrentIntent(intent: Intent?, bridge: TorrentBridge): Boolean {
+        if (intent == null) return false
+        if (intent.getBooleanExtra("open_torrents", false)) {
+            intent.removeExtra("open_torrents")
+            pendingOpenTorrents = true
+            return true
+        }
+        val magnet = bridge.extractMagnetFromIntent(intent)
+        if (magnet != null) {
+            Log.d(TAG, "Dispatching magnet intent: $magnet")
+            // If the EventChannel already has a listener, push the event there.
+            // Otherwise stash it for Flutter to poll via getInitialTorrentIntent.
+            pendingTorrentIntent = magnet
+            pendingTorrentIntentIsFile = false
+            return true
+        }
+        val torrentPath = bridge.extractTorrentFileFromIntent(intent)
+        if (torrentPath != null) {
+            Log.d(TAG, "Dispatching .torrent file intent: $torrentPath")
+            pendingTorrentIntent = torrentPath
+            pendingTorrentIntentIsFile = true
+            return true
+        }
+        return false
     }
 
 }

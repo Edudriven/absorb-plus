@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xml/xml.dart' as xml;
 import 'firebase_sync_service.dart';
+import 'gdrive_api_service.dart';
 import 'gdrive_metadata_parser.dart';
 import 'mega/mega_client.dart';
 import 'mega/mega_sync_service.dart';
@@ -86,6 +87,44 @@ class LocalLibraryService {
         l == 'folder.jpg';
   }
 
+  /// Computes item count, total size, duration, and audio track count for a
+  /// local library so Server Admin stats stay accurate.
+  Future<Map<String, dynamic>> getLibraryStats(String libraryId) async {
+    final books = await getLocalBooks(libraryId);
+    int totalBytes = 0;
+    double totalDur = 0.0;
+    int numAudioFiles = 0;
+    for (final item in books) {
+      final media = item['media'] as Map<String, dynamic>? ?? {};
+      totalDur += (media['duration'] as num?)?.toDouble() ?? 0.0;
+      final tracks = media['tracks'] as List<dynamic>? ?? const [];
+      numAudioFiles += tracks.length;
+      for (final t in tracks) {
+        if (t is Map) {
+          final meta = t['metadata'] as Map?;
+          final sz = (meta?['size'] as num?)?.toInt() ??
+              (t['size'] as num?)?.toInt() ??
+              0;
+          if (sz > 0) totalBytes += sz;
+        }
+      }
+      final ebook = media['ebookFile'] as Map?;
+      if (ebook != null) {
+        final eMeta = ebook['metadata'] as Map?;
+        final esz = (eMeta?['size'] as num?)?.toInt() ??
+            (ebook['size'] as num?)?.toInt() ??
+            0;
+        if (esz > 0) totalBytes += esz;
+      }
+    }
+    return {
+      'totalItems': books.length,
+      'totalSize': totalBytes,
+      'totalDuration': totalDur,
+      'numAudioFiles': numAudioFiles,
+    };
+  }
+
   Future<List<Map<String, dynamic>>> getLocalLibraries() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_libsKey);
@@ -134,6 +173,47 @@ class LocalLibraryService {
     return list;
   }
 
+  /// Restores previously removed local books by clearing their IDs from
+  /// [local_removed_books] and rescanning [libraryId].
+  Future<void> restoreRemovedBooks(String libraryId, List<String> bookIds) async {
+    if (bookIds.isEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    final removed = (prefs.getStringList(_removedBooksKey) ?? []).toSet();
+    removed.removeAll(bookIds);
+    await prefs.setStringList(_removedBooksKey, removed.toList());
+    await scanLocalLibrary(libraryId);
+  }
+
+  /// Clears any [local_removed_books] IDs belonging to [folderPath] or files
+  /// directly inside it, so explicitly re-adding or re-downloading a folder
+  /// restores it to the library.
+  Future<void> _unmarkRemovedUnderFolder(String folderPath) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final removed = (prefs.getStringList(_removedBooksKey) ?? []).toSet();
+      if (removed.isEmpty) return;
+
+      var changed = removed.remove('local_book_${folderPath.hashCode.abs()}');
+      final dir = Directory(folderPath);
+      if (await dir.exists()) {
+        await for (final entity in dir.list(recursive: true, followLinks: false)) {
+          if (entity is Directory) {
+            if (removed.remove('local_book_${entity.path.hashCode.abs()}')) {
+              changed = true;
+            }
+          } else if (entity is File) {
+            if (removed.remove('local_${entity.path.hashCode.abs()}')) {
+              changed = true;
+            }
+          }
+        }
+      }
+      if (changed) {
+        await prefs.setStringList(_removedBooksKey, removed.toList());
+      }
+    } catch (_) {}
+  }
+
   Future<void> _saveLocalLibraries(List<Map<String, dynamic>> libs) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_libsKey, jsonEncode(libs));
@@ -158,6 +238,7 @@ class LocalLibraryService {
         lib['folders'] = folders;
         libs[idx] = lib;
         await _saveLocalLibraries(libs);
+        await _unmarkRemovedUnderFolder(folderPath);
         await scanLocalLibrary(libraryId);
         return lib;
       }
@@ -303,14 +384,151 @@ class LocalLibraryService {
   /// - Persists the id in a `local_removed_books` list so folder-scanned
   ///   books stay hidden after the next scan.
   /// - Fires [onLocalLibrariesUpdated].
-  Future<bool> removeLocalBook(String itemId) async {
+  /// Returns true if [itemId] was imported by the built-in torrent downloader
+  /// (stored under app-managed `local_books/`).
+  Future<bool> isTorrentBook(String itemId) async {
+    final appSupport = await getApplicationSupportDirectory();
+    final torrentBooksDir =
+        '${appSupport.path}${Platform.pathSeparator}local_books${Platform.pathSeparator}';
+    for (final list in _cachedBooks.values) {
+      for (final b in list) {
+        if (b['id'] != itemId) continue;
+        final p = _extractBookFolderOrFilePath(b);
+        if (p != null && p.startsWith(torrentBooksDir)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// Synchronous check for whether [itemId] (or [item]) is a torrent book
+  /// stored under the app-managed `local_books` directory.
+  bool isTorrentBookSync(String itemId, [Map<String, dynamic>? item]) {
+    final sep = Platform.pathSeparator;
+    final marker = '${sep}local_books$sep';
+    if (item != null) {
+      final p = _extractBookFolderOrFilePath(item);
+      if (p != null && (p.contains(marker) || p.contains('/local_books/'))) {
+        return true;
+      }
+    }
+    for (final list in _cachedBooks.values) {
+      for (final b in list) {
+        if (b['id'] != itemId) continue;
+        final p = _extractBookFolderOrFilePath(b);
+        if (p != null && (p.contains(marker) || p.contains('/local_books/'))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  static String? _extractBookFolderOrFilePath(Map<String, dynamic> book) {
+    final path = book['path'] as String?;
+    if (path != null && path.isNotEmpty) return path;
+    final media = book['media'] as Map?;
+    final audio = media?['audioFiles'] as List?;
+    if (audio != null && audio.isNotEmpty && audio.first is Map) {
+      final first = audio.first as Map;
+      final lp = first['localPath'] as String?;
+      if (lp != null && lp.isNotEmpty) return lp;
+      final p = (first['metadata'] as Map?)?['path'] as String?;
+      if (p != null && p.isNotEmpty) return p;
+    }
+    final tracks = media?['tracks'] as List?;
+    if (tracks != null && tracks.isNotEmpty && tracks.first is Map) {
+      final lp = (tracks.first as Map)['localPath'] as String?;
+      if (lp != null && lp.isNotEmpty) return lp;
+    }
+    final ebook = media?['ebookFile'] as Map?;
+    final elp = ebook?['localPath'] as String?;
+    if (elp != null && elp.isNotEmpty) return elp;
+    final ep = (ebook?['metadata'] as Map?)?['path'] as String?;
+    if (ep != null && ep.isNotEmpty) return ep;
+    final cover = book['_localCoverUrl'] as String?;
+    if (cover != null && cover.isNotEmpty) return cover;
+    return null;
+  }
+
+  /// Updates the chapters list for a local book item and persists it.
+  Future<bool> updateLocalChapters(
+    String itemId,
+    List<Map<String, dynamic>> chapters,
+  ) async {
+    final libs = await getLocalLibraries();
+    for (final lib in libs) {
+      final libId = lib['id'] as String?;
+      if (libId == null) continue;
+      final list = await getLocalBooks(libId);
+      final idx = list.indexWhere((b) => b['id'] == itemId);
+      if (idx == -1) continue;
+
+      final book = Map<String, dynamic>.from(list[idx]);
+      final media = Map<String, dynamic>.from((book['media'] as Map?) ?? {});
+      media['chapters'] = chapters;
+      double maxEnd = (media['duration'] as num?)?.toDouble() ?? 0.0;
+      for (final c in chapters) {
+        final end = (c['end'] as num?)?.toDouble() ?? 0.0;
+        if (end > maxEnd) maxEnd = end;
+      }
+      if (maxEnd > 0) {
+        media['duration'] = maxEnd;
+        book['duration'] = maxEnd;
+      }
+      book['media'] = media;
+      list[idx] = book;
+      _cachedBooks[libId] = list;
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('$_booksKeyPrefix$libId', jsonEncode(list));
+      onLocalLibrariesUpdated?.call();
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> removeLocalBook(String itemId, {bool deleteFiles = false}) async {
     final prefs = await SharedPreferences.getInstance();
     bool foundInCache = false;
+    final pathsToDelete = <String>{};
+    String? bookFolderPath;
 
-    // 1. Remove from every in-memory cache bucket.
+    // 1. Collect file/folder paths before removing from in-memory cache.
     for (final entry in Map.of(_cachedBooks).entries) {
       final libId = entry.key;
       final list = entry.value;
+      for (final b in list) {
+        if (b['id'] != itemId) continue;
+        final p = b['path'] as String?;
+        if (p != null && p.isNotEmpty) bookFolderPath = p;
+        final media = b['media'] as Map?;
+        final audio = media?['audioFiles'] as List?;
+        if (audio != null) {
+          for (final a in audio) {
+            if (a is Map) {
+              final lp = a['localPath'] as String?;
+              if (lp != null && lp.isNotEmpty) pathsToDelete.add(lp);
+              final ap = (a['metadata'] as Map?)?['path'] as String?;
+              if (ap != null && ap.isNotEmpty) pathsToDelete.add(ap);
+            }
+          }
+        }
+        final tracks = media?['tracks'] as List?;
+        if (tracks != null) {
+          for (final t in tracks) {
+            if (t is Map) {
+              final lp = t['localPath'] as String?;
+              if (lp != null && lp.isNotEmpty) pathsToDelete.add(lp);
+            }
+          }
+        }
+        final ebook = media?['ebookFile'] as Map?;
+        final elp = ebook?['localPath'] as String?;
+        if (elp != null && elp.isNotEmpty) pathsToDelete.add(elp);
+        final ep = (ebook?['metadata'] as Map?)?['path'] as String?;
+        if (ep != null && ep.isNotEmpty) pathsToDelete.add(ep);
+      }
       final before = list.length;
       list.removeWhere((b) => b['id'] == itemId);
       if (list.length != before) {
@@ -320,37 +538,106 @@ class LocalLibraryService {
       }
     }
 
-    // 2. Persist the id as a "permanently removed" book so folder scans skip
-    //    it on future runs.
-    final removedList = (prefs.getStringList(_removedBooksKey) ?? []).toSet();
-    final addedToRemoved = removedList.add(itemId);
-    await prefs.setStringList(_removedBooksKey, removedList.toList());
+    // 2. Delete files on disk when requested (e.g. "Delete Permanently").
+    if (deleteFiles) {
+      final appSupport = await getApplicationSupportDirectory();
+      final managedBooks = '${appSupport.path}${Platform.pathSeparator}local_books';
+      final managedImports = '${appSupport.path}${Platform.pathSeparator}local_imports';
 
-    // 3. Remove matching filePaths entries from every library definition.
+      // If any file lives inside app-managed local_books/<Title>/, treat that
+      // <Title> directory as the bookFolderPath so the whole folder is removed.
+      if (bookFolderPath == null) {
+        final prefix = '$managedBooks${Platform.pathSeparator}';
+        for (final fp in pathsToDelete) {
+          if (fp.startsWith(prefix)) {
+            final rel = fp.substring(prefix.length);
+            final topDir = rel.split(Platform.pathSeparator).first;
+            if (topDir.isNotEmpty) {
+              bookFolderPath = '$prefix$topDir';
+              break;
+            }
+          }
+        }
+      }
+
+      // If this book lives in its own app-managed folder (local_books/<Title>/),
+      // remove the entire folder cleanly (including cover.jpg).
+      if (bookFolderPath != null &&
+          bookFolderPath.startsWith('$managedBooks${Platform.pathSeparator}')) {
+        try {
+          final dir = Directory(bookFolderPath);
+          if (await dir.exists()) await dir.delete(recursive: true);
+        } catch (e) {
+          debugPrint('[LocalLibrary] delete folder failed: $e');
+        }
+      } else {
+        for (final fp in pathsToDelete) {
+          try {
+            final f = File(fp);
+            if (await f.exists()) await f.delete();
+          } catch (e) {
+            debugPrint('[LocalLibrary] delete file $fp failed: $e');
+          }
+        }
+        if (bookFolderPath != null && !bookFolderPath.startsWith(managedImports)) {
+          try {
+            final dir = Directory(bookFolderPath);
+            if (await dir.exists() && await dir.list().isEmpty) {
+              await dir.delete();
+            }
+          } catch (_) {}
+        }
+      }
+    }
+
+    // 3. When keeping files on disk (!deleteFiles), persist the id so folder
+    //    scans skip it on future runs. When deleting permanently (deleteFiles),
+    //    do NOT keep it in removedBooks — otherwise re-downloading the same
+    //    book to the same path would be hidden forever.
+    final removedList = (prefs.getStringList(_removedBooksKey) ?? []).toSet();
+    final bool changedRemoved;
+    if (deleteFiles) {
+      changedRemoved = removedList.remove(itemId);
+    } else {
+      changedRemoved = removedList.add(itemId);
+    }
+    if (changedRemoved) {
+      await prefs.setStringList(_removedBooksKey, removedList.toList());
+    }
+    final addedToRemoved = !deleteFiles && changedRemoved;
+
+    // 4. Remove matching filePaths and folder entries from every library definition.
     final libs = await getLocalLibraries();
-    var foundInFilePaths = false;
+    var foundInLibs = false;
     for (var i = 0; i < libs.length; i++) {
       final lib = Map<String, dynamic>.from(libs[i]);
       final rawPaths = ((lib['filePaths'] as List<dynamic>?) ?? []).cast<String>();
-      // Try to find a path that would hash to this itemId.
       final filteredPaths = rawPaths.where((p) {
         final candidateId = 'local_${p.hashCode.abs()}';
-        return candidateId != itemId;
+        return candidateId != itemId && !pathsToDelete.contains(p);
       }).toList();
       if (filteredPaths.length != rawPaths.length) {
         lib['filePaths'] = filteredPaths;
-        libs[i] = lib;
-        foundInFilePaths = true;
+        foundInLibs = true;
       }
+      if (deleteFiles && bookFolderPath != null) {
+        final rawFolders = (lib['folders'] as List<dynamic>?) ?? [];
+        final filteredFolders = rawFolders.where((f) {
+          if (f is! Map) return true;
+          return f['path'] != bookFolderPath && f['id'] != bookFolderPath;
+        }).toList();
+        if (filteredFolders.length != rawFolders.length) {
+          lib['folders'] = filteredFolders;
+          foundInLibs = true;
+        }
+      }
+      if (foundInLibs) libs[i] = lib;
     }
-    if (foundInFilePaths) {
+    if (foundInLibs) {
       await _saveLocalLibraries(libs);
     }
 
-    // Return true if the item was found anywhere OR was freshly added to the
-    // removal list (covers items that only exist in folder scans not yet
-    // reflected in _cachedBooks).
-    final success = foundInCache || foundInFilePaths || addedToRemoved;
+    final success = foundInCache || foundInLibs || addedToRemoved || changedRemoved;
     if (success) {
       onLocalLibrariesUpdated?.call();
     }
@@ -760,10 +1047,43 @@ class LocalLibraryService {
     // scanned folder).
     final seenSignatures = <String>{};
 
+    // Consolidate any legacy per-book `.../local_books/<Title>` folder entries
+    // into the single `.../local_books` root folder.
+    final appSupport = await getApplicationSupportDirectory();
+    final torrentBooksRoot =
+        '${appSupport.path}${Platform.pathSeparator}local_books';
+    final torrentBooksPrefix = '$torrentBooksRoot${Platform.pathSeparator}';
+    final rawFolders = (lib['folders'] as List<dynamic>? ?? [])
+        .whereType<Map>()
+        .map((f) => Map<String, dynamic>.from(f))
+        .toList();
+    if (rawFolders.any((f) {
+      final p = (f['path'] ?? f['id'])?.toString() ?? '';
+      return p.startsWith(torrentBooksPrefix);
+    })) {
+      rawFolders.removeWhere((f) {
+        final p = (f['path'] ?? f['id'])?.toString() ?? '';
+        return p.startsWith(torrentBooksPrefix);
+      });
+      if (!rawFolders.any(
+          (f) => (f['path'] ?? f['id'])?.toString() == torrentBooksRoot)) {
+        rawFolders.add({
+          'id': torrentBooksRoot,
+          'name': (lib['name'] as String?) ?? 'Local Books',
+          'path': torrentBooksRoot,
+        });
+      }
+      final libIdx = libs.indexWhere((l) => l['id'] == libraryId);
+      if (libIdx != -1) {
+        final updatedLib = Map<String, dynamic>.from(libs[libIdx]);
+        updatedLib['folders'] = rawFolders;
+        libs[libIdx] = updatedLib;
+        await _saveLocalLibraries(libs);
+      }
+    }
+
     // 1. Scan folders
-    final rawFolders = (lib['folders'] as List<dynamic>? ?? []);
     for (final rf in rawFolders) {
-      if (rf is! Map) continue;
       final path = (rf['path'] ?? rf['id'])?.toString() ?? '';
       if (path.isEmpty) continue;
       final rootDir = Directory(path);
@@ -814,10 +1134,17 @@ class LocalLibraryService {
       }
     }
 
-    // Filter out books the user has explicitly deleted.
+    // Filter out books the user has explicitly removed, and surface any that
+    // still exist on disk as "rediscovered" so the user can restore them.
+    final rediscovered = <Map<String, dynamic>>[];
     if (removedSet.isNotEmpty) {
-      books.removeWhere((b) => removedSet.contains(b['id'] as String? ?? ''));
+      books.removeWhere((b) {
+        final isRemoved = removedSet.contains(b['id'] as String? ?? '');
+        if (isRemoved) rediscovered.add(b);
+        return isRemoved;
+      });
     }
+    GDriveApiService.setLocalRediscoveredBooks(libraryId, rediscovered);
 
     _cachedBooks[libraryId] = books;
     final prefs = await SharedPreferences.getInstance();
@@ -879,12 +1206,18 @@ class LocalLibraryService {
       String? folderPublishedYear;
       String? resolvedCoverPath = coverFile?.path;
 
+      var folderChapters = <Map<String, dynamic>>[];
       try {
         final meta = await GDriveMetadataParser.parseMetadata(
           fileUrl: Uri.file(audioFiles.first.path).toString(),
           extractCoverBytes: resolvedCoverPath == null,
         ).timeout(const Duration(seconds: 3), onTimeout: () => null);
         if (meta != null) {
+          if (meta.chapters.isNotEmpty) {
+            folderChapters = meta.chapters
+                .map((c) => Map<String, dynamic>.from(c))
+                .toList();
+          }
           // Prefer metadata from embedded tags over folder/parent name
           if ((meta.album ?? meta.title ?? '').isNotEmpty) {
             folderTitle = (meta.album ?? meta.title)!;
@@ -961,7 +1294,24 @@ class LocalLibraryService {
             offset = meta.duration;
             tracks[0]['duration'] = meta.duration;
           }
+          if (folderChapters.isEmpty && meta != null && meta.chapters.isNotEmpty) {
+            folderChapters = meta.chapters
+                .map((c) => Map<String, dynamic>.from(c))
+                .toList();
+          }
         } catch (_) {}
+      }
+      if (folderChapters.isEmpty && tracks.length > 1) {
+        folderChapters = [
+          for (var i = 0; i < tracks.length; i++)
+            {
+              'id': i,
+              'start': (tracks[i]['startOffset'] as num?)?.toDouble() ?? 0.0,
+              'end': ((tracks[i]['startOffset'] as num?)?.toDouble() ?? 0.0) +
+                  ((tracks[i]['duration'] as num?)?.toDouble() ?? 0.0),
+              'title': (tracks[i]['title'] as String?) ?? 'Chapter ${i + 1}',
+            },
+        ];
       }
 
       final ebookMap = ebookFiles.isNotEmpty
@@ -976,6 +1326,7 @@ class LocalLibraryService {
           author: folderAuthor,
           coverPath: resolvedCoverPath,
           tracks: tracks,
+          chapters: folderChapters,
           duration: offset,
           size: totalSize,
           ebookFile: ebookMap,
@@ -1031,6 +1382,7 @@ class LocalLibraryService {
       String? publisher;
       String? publishedYear;
       String? resolvedCoverPath = coverFile?.path;
+      var chapters = <Map<String, dynamic>>[];
       try {
         final meta = await GDriveMetadataParser.parseMetadata(
           fileUrl: Uri.file(f.path).toString(),
@@ -1038,6 +1390,11 @@ class LocalLibraryService {
         ).timeout(const Duration(seconds: 3), onTimeout: () => null);
         if (meta != null) {
           if (meta.duration > 0) dur = meta.duration;
+          if (meta.chapters.isNotEmpty) {
+            chapters = meta.chapters
+                .map((c) => Map<String, dynamic>.from(c))
+                .toList();
+          }
           if ((meta.title ?? '').isNotEmpty) title = meta.title!;
           if ((meta.author ?? '').isNotEmpty) author = meta.author!;
           if ((meta.description ?? '').isNotEmpty) description = meta.description;
@@ -1094,6 +1451,7 @@ class LocalLibraryService {
         author: author,
         coverPath: resolvedCoverPath,
         tracks: tracks,
+        chapters: chapters,
         duration: dur,
         size: len,
         description: description,
@@ -1386,6 +1744,7 @@ class LocalLibraryService {
     required String author,
     String? coverPath,
     required List<Map<String, dynamic>> tracks,
+    List<Map<String, dynamic>> chapters = const [],
     required double duration,
     required int size,
     Map<String, dynamic>? ebookFile,
@@ -1450,7 +1809,7 @@ class LocalLibraryService {
         },
         'audioFiles': tracks,
         'tracks': tracks,
-        'chapters': const <Map<String, dynamic>>[],
+        'chapters': chapters,
         'duration': duration,
         'size': size,
         'numAudioFiles': tracks.length,
